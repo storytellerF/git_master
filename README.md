@@ -2,6 +2,20 @@
 
 基于 [GPUI](https://www.gpui.rs/) 构建的桌面应用，可一眼查看父目录下所有 Git 仓库的状态。打开工作区目录后，左侧栏展示各仓库是否干净、当前分支和领先／落后提交数，右侧面板展示仓库详情与提交历史。
 
+## 运行
+
+从源码启动需要当前稳定版 Rust 工具链（edition 2024）和 Git。Linux 构建前请先安装[平台依赖](DEVELOPMENT.md#开发起步)。
+
+```sh
+git clone https://github.com/storytellerF/git_master.git
+cd git_master
+cargo run
+```
+
+启动后，打开 **Git Master** 旁的工作区菜单，选择 **打开工作区**，再选择包含多个 Git 仓库的父目录。
+
+在仓库根目录执行 `cargo build --release` 可生成可执行文件。Windows 运行 `.\target\release\git_master.exe`，macOS 和 Linux 运行 `./target/release/git_master`。
+
 ## 功能
 
 - **工作区导航**：工作区菜单在本地记住最近八个目录。可按名称或路径搜索仓库，并按 All／Modified／To sync 过滤。仓库分为 Needs attention 与 Other repositories 两组；过滤保留已选仓库。展开的子模块仍显示在父仓库下。
@@ -17,11 +31,8 @@
   - 当前分支。
   - 工作树是否干净（绿色 `✓`／红色 `●`）。
   - 每个远端相对当前分支的 `↑ahead ↓behind` 数量；该远端有已配置上游时使用上游分支名，否则使用同名分支。`—` 表示没有可比较的已获取引用。计数基于本地已获取引用，点击 **Fetch All** 更新。
-- **Switch all to default**：后台将每个列出的项目切换到默认分支，依次使用 `origin/HEAD`、其他远端一致认可的默认分支，以及本地 `main` 或 `master`。已识别远端默认分支没有本地分支时，创建跟踪分支。绝不强制 checkout 或丢弃改动；失败记录日志，其他项目继续。子模块不单独切换。
-- **详情面板（Overview 页签）**：展示仓库路径、当前分支、远端 URL，以及新增、修改、删除、重命名和冲突文件数。
-- **提交历史（History 页签）**：列表和画布共享分支过滤。初始历史包含每个选定分支及匹配远端分支最多 200 个提交，保留较旧分支尖端可见。通过 **Load 200 more per branch** 继续加载，画布平移接近底部时也会追加一批。追加时已有卡片、拖动位置、平移和缩放保持不变。可切换分支，或安全删除非当前且已完全合并的本地分支。每个远端提供 Fetch、Pull --rebase、Push 和 Reset；Pull 使用 Git 自动 stash，使本地编辑在 rebase 后恢复。列表绘制父链接展示分叉和合并，虚线尾部表示已加载范围外的历史。画布直接以圆角提交卡片作为节点，不使用外部圆点、端口或侧边时间线。父连接从卡片底部连到父卡片顶部；灰色虚线 gitlink 从主提交卡片右边连到模块卡片左边。路由避开卡片内容及附近的 HEAD 引用标签。蓝色虚线父连接表示尚未加载的历史。卡片和引用标签可拖动，背景平移和滚轮缩放保留图结构。
-- **Changes**：列出已修改和未跟踪文件，预览暂存及工作树差异，支持逐文件 Stage／Unstage，不丢弃工作树编辑。
-- **Stashes**：保存已跟踪改动与未跟踪文件，列出 stash，点击名称或 View 打开保存内容，展示提交信息和文件摘要，并分别展示暂存、工作树、未跟踪差异；支持 Apply、Pop 和确认删除。Apply 保留 stash，Pop 仅在应用成功后移除。创建 stash 必须配置 Git 身份。两个页签选中时加载并提供 Refresh，已初始化子模块同样可用。两个差异视图都使用等宽代码显示、独立新旧行号栏、红绿删除／新增行和词级高亮，空部分隐藏。自动从 PATH 检测 Difftastic，通过其结构化输出取得行对齐和修改 token 范围；缺失或无法预览时使用内置 Git diff。每次预览重新检测，无需修改 Git 配置。每份差异文本最多 512 KiB，代码视图最多 2,000 行。
+- **全部切换至默认分支**：后台将每个列出的项目切换到默认分支，依次使用 `origin/HEAD`、其他远端一致认可的默认分支，以及本地 `main` 或 `master`。已识别远端默认分支没有本地分支时，创建跟踪分支。绝不强制 checkout 或丢弃改动；失败记录日志，其他项目继续。子模块不单独切换。
+- **历史**：列表和画布共享分支过滤。初始历史包含每个选定分支及匹配远端分支最多 200 个提交，保留较旧分支尖端可见。通过 **Load 200 more per branch** 继续加载，画布平移接近底部时也会追加一批。追加时已有卡片、拖动位置、平移和缩放保持不变。可切换分支，或安全删除非当前且已完全合并的本地分支。每个远端提供 Fetch、Pull --rebase、Push 和 Reset；Pull 使用 Git 自动 stash，使本地编辑在 rebase 后恢复。列表绘制父链接展示分叉和合并，虚线尾部表示已加载范围外的历史。画布直接以圆角提交卡片作为节点，不使用外部圆点、端口或侧边时间线。父连接从卡片底部连到父卡片顶部；灰色虚线 gitlink 从主提交卡片右边连到模块卡片左边。路由避开卡片内容及附近的 HEAD 引用标签。蓝色虚线父连接表示尚未加载的历史。卡片和引用标签可拖动，背景平移和滚轮缩放保留图结构。
 - **同步颜色**：已同步为绿，领先为蓝，落后为黄，分叉为红，无法比较为灰。
 - **提交详情**：点击列表、画布中的提交或其 HEAD 引用标签，在历史右侧的检查面板中打开完整哈希、父提交、作者／提交者身份及日期、完整消息和变更文件统计。消息编码由 Git 解码为 UTF-8，用于显示和复制。提交正文支持 Markdown 标题、强调、列表、任务列表、引用、代码块、表格，以及网页／邮件链接，可切换 Preview／Source 并复制原正文。HTML 按字面显示，图片只显示替代文本，不加载外部资源。提供 Copy 与 Close、行内哈希复制和可展开的只读文件差异。子模块节点使用自身仓库；拖动画布节点不会打开详情。合并改动与第一个父提交比较。
 - **主仓库／子模块提交图**：画布将主仓库和直接子模块放在相邻泳道。虚线展示每个主仓库提交通过 Git gitlink 记录的子模块提交。已加载历史之外的引用，以及未初始化子模块的引用，保留为占位节点。
@@ -29,53 +40,15 @@
 - **子模块初始化**：未初始化子模块显示状态和 URL，可在右侧用 `git submodule update --init` 初始化。
 - **非阻塞 UI**：所有 Git I/O 在后台线程运行，扫描仓库和加载详情时界面保持响应。过时的扫描与详情结果自动丢弃。
 
-## 技术栈
-
-- [`gpui`](https://crates.io/crates/gpui)：GPU 加速的 Rust UI 框架。
-- [`git2`](https://crates.io/crates/git2)：libgit2 的 Rust 绑定。
-- [`chrono`](https://crates.io/crates/chrono)：提交时间戳格式化。
-
-## 构建与运行
-
-需要 Rust 工具链（edition 2024，建议使用较新的稳定版）。
-
-```bash
-# Run in development mode
-cargo run
-
-# Build a release binary
-cargo build --release
-./target/release/git_master
-```
-
-启动后，打开 **Git Master** 旁的工作区菜单，选择 **打开工作区**，再选择包含多个 Git 仓库的父目录。
-
-## 项目结构
-
-```
-src/
-├── main.rs              # Entry point and window creation
-├── app_state.rs         # Application state and top-level Render implementation
-├── git_ops.rs           # Repository scanning, details, and commit log retrieval via git2
-├── models.rs            # Data structures such as RepoInfo, RepoDetail, and LogEntry
-└── ui/
-    ├── mod.rs
-    ├── top_bar.rs       # Top directory selection bar
-    ├── repo_list.rs     # Repository list in the left sidebar
-    ├── detail_panel.rs  # Details and commit history panel on the right
-    ├── commit_canvas.rs # Commit graph layout and canvas interactions
-    └── theme.rs         # Color constants
-```
-
 ## 视图
 
-- **Changes** 按暂存、未暂存、未跟踪和冲突分组。预览根据所选组比较 HEAD／索引或索引／工作树；Stage 和 Unstage 保留工作文件。冲突显示有界只读当前文件、可独立折叠的索引阶段视图及外部恢复步骤。将冲突标为已解决时，必须先确认再暂存；不会自动合并或验证解决结果。
-- **Stashes** 分开显示已保存索引、工作树和未跟踪内容。Apply 保留记录；Pop 仅在应用成功且索引无冲突后移除。冲突时保留记录并显示恢复指引。删除使用跟随主题的确认对话框，初始焦点为 Cancel。
-- **Overview** 展示仓库路径、分支、HEAD、Git 状态、变更、远端比较和子模块，并提供复制、打开、fetch 和导航操作。远端地址经过脱敏；比较选择不修改 Git 上游配置。
+- **变更** 按暂存、未暂存、未跟踪和冲突分组。预览根据所选组比较 HEAD／索引或索引／工作树，支持逐文件 Stage／Unstage 并保留工作文件。冲突显示有界只读当前文件、可独立折叠的索引阶段视图及外部恢复步骤。将冲突标为已解决时，必须先确认再暂存；不会自动合并或验证解决结果。
+- **暂存记录** 保存已跟踪改动与未跟踪文件。选择条目名称或 View 可查看提交信息、文件摘要，以及单独的索引、工作树和未跟踪差异。Apply 保留记录；Pop 仅在应用成功且索引无冲突后移除。冲突时保留记录并显示恢复指引。删除使用跟随主题的确认对话框，初始焦点为 Cancel。创建 stash 必须配置 Git 身份。
+- **差异预览**：变更和暂存记录在页签选中时加载，均提供 Refresh，并支持已初始化的子模块。两个视图使用等宽代码、独立新旧行号栏、红绿删除／新增行和词级高亮，隐藏空分区。每次预览从 PATH 检测 Difftastic 并使用其结构化输出取得行对齐和修改 token 范围。缺失或无法预览时使用内置 Git diff，无需修改 Git 配置。每份差异文本最多 512 KiB，代码视图最多 2,000 行。
+- **概览** 展示仓库路径、分支、HEAD、Git 状态、远端比较和子模块，并统计新增、修改、删除、重命名和冲突文件。提供复制、打开、fetch 和导航操作。远端地址经过脱敏；比较选择不修改 Git 上游配置。
 - **Canvas** 显示本地及已获取远端的分支尖端引用卡片，远端符号 HEAD 可用时也显示。细引用线从每张标签卡片直接连到其提交，并跟随拖动；它们与提交父连接和子模块连接不同。支持缩放、适合窗口、返回 HEAD 和重置布局。适合窗口会包含每张已加载卡片，即使历史很长；概览比例下泳道标题保持分开。概览保留已加载范围；可显式 Load more，或放大后平移接近边界以自动加载。父连接与子模块 gitlink 分开。窄窗口优先折叠提交详情，并提供显式展开控件。
 
 ## 说明
-
 
 - Reset 要求工作树和索引干净，不能有未跟踪文件或进行中的 Git 操作。请先提交或 stash。Fetch 前后都会检查；Reset 仍会用远端分支替换本地提交，必须确认。
 - 右键侧栏项目可打开目录或在该目录启动终端（Windows 为 PowerShell，macOS 为 Terminal，Linux 为 `x-terminal-emulator`）。分支切换、Fetch、Pull 和 Push 位于仓库标题栏。Reset 位于远端的 **⋯** 菜单。工作区菜单包含批操作、最近目录和操作日志。批量切换在确认前预览父仓库及其默认分支。
@@ -83,4 +56,4 @@ src/
 - 移动节点只改变当前应用会话中的视觉位置，不重排或修改 Git 历史。
 - 扫描只检查所选父目录的直接子目录，不递归搜索嵌套仓库。
 
-开发环境、测试命令和 P0/P1 E2E 覆盖矩阵见 [DEVELOPMENT.md](DEVELOPMENT.md)。
+开发环境和验证命令见[开发指南](DEVELOPMENT.md)。
