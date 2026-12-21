@@ -1,6 +1,5 @@
 use super::{icons::icon, theme};
 use gpui::*;
-use std::{cell::RefCell, rc::Rc};
 
 #[derive(Clone)]
 pub struct Description {
@@ -8,14 +7,6 @@ pub struct Description {
     pub detail: String,
     pub answers: Vec<String>,
 }
-pub type PromptState = Rc<RefCell<Option<Description>>>;
-#[derive(Clone, Default)]
-pub struct Instrumentation {
-    #[cfg(feature = "test-rpc")]
-    pub bounds: crate::test_rpc::tracked::BoundsRegistry,
-    pub state: PromptState,
-}
-
 /// Structured content crosses GPUI's string-based prompt boundary without losing field identity.
 pub fn details(
     icon: &str,
@@ -29,9 +20,7 @@ pub fn details(
 
 struct Confirmation {
     description: Description,
-    instrumentation: Instrumentation,
-    focus: FocusHandle,
-    selected: usize,
+    focus: Vec<FocusHandle>,
     critical: bool,
 }
 
@@ -43,19 +32,15 @@ pub fn build(
     handle: PromptHandle,
     window: &mut Window,
     cx: &mut App,
-    instrumentation: Instrumentation,
 ) -> RenderablePromptHandle {
     let description = Description {
         message: message.into(),
         detail: detail.unwrap_or_default().into(),
         answers: answers.iter().map(|a| a.label().to_string()).collect(),
     };
-    *instrumentation.state.borrow_mut() = Some(description.clone());
     let view = cx.new(|cx| Confirmation {
         description,
-        instrumentation,
-        focus: cx.focus_handle(),
-        selected: 0,
+        focus: answers.iter().map(|_| cx.focus_handle()).collect(),
         critical: matches!(level, PromptLevel::Critical),
     });
     handle.with_view(view, window, cx)
@@ -63,12 +48,11 @@ pub fn build(
 impl EventEmitter<PromptResponse> for Confirmation {}
 impl Focusable for Confirmation {
     fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus.clone()
+        self.focus[0].clone()
     }
 }
 impl Confirmation {
     fn answer(&mut self, index: usize, cx: &mut Context<Self>) {
-        *self.instrumentation.state.borrow_mut() = None;
         cx.emit(PromptResponse(index));
         cx.notify();
     }
@@ -228,7 +212,7 @@ impl Render for Confirmation {
             .iter()
             .enumerate()
             .map(|(index, label)| {
-                let id = format!("test-prompt-answer-{index}");
+                let id = format!("confirmation-answer-{index}");
                 let primary = index > 0;
                 let danger = primary
                     && self.critical
@@ -244,13 +228,17 @@ impl Render for Confirmation {
                 };
                 let button = div()
                     .id(ElementId::Name(id.clone().into()))
+                    .accessibility_id(id.clone())
+                    .role(Role::Button)
+                    .aria_label(label.clone())
+                    .track_focus(&self.focus[index])
                     .flex_1()
                     .min_h(px(40.0))
                     .px(px(14.0))
                     .py(px(9.0))
                     .rounded(px(4.0))
                     .border_1()
-                    .border_color(rgb(if self.selected == index {
+                    .border_color(rgb(if self.focus[index].is_focused(window) {
                         p.accent
                     } else {
                         p.border
@@ -279,81 +267,84 @@ impl Render for Confirmation {
                     })
                     .child(label.clone())
                     .on_click(cx.listener(move |this, _, _, cx| this.answer(index, cx)));
-                #[cfg(feature = "test-rpc")]
-                {
-                    crate::test_rpc::tracked::tracked(&id, button, &self.instrumentation.bounds)
-                }
-                #[cfg(not(feature = "test-rpc"))]
-                {
-                    button.into_any_element()
-                }
+                button.into_any_element()
             })
             .collect::<Vec<_>>();
-        div()
-            .size_full()
-            .absolute()
-            .top_0()
-            .left_0()
-            .bg(rgba(0x00000055))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .track_focus(&self.focus)
-                    .w(px(width.min(viewport_width - 40.0)))
-                    .p(px(24.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(rgb(p.border))
-                    .shadow_lg()
-                    .bg(rgb(p.bg_base))
-                    .text_color(rgb(p.text_primary))
-                    .font_family("Segoe UI")
-                    .text_size(px(16.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(24.0))
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                        match event.keystroke.key.as_str() {
-                            "escape" => this.answer(0, cx),
-                            "tab" | "left" | "right" => {
-                                this.selected =
-                                    (this.selected + 1) % this.description.answers.len().max(1);
-                                cx.notify();
-                            }
-                            // Keep the modal mounted until key-up, so restoring focus
-                            // cannot activate the button that opened it with that key-up.
-                            "enter" | "space" => {}
-                            _ => return,
+        modal_backdrop().child(
+            div()
+                .id("confirmation")
+                .role(Role::AlertDialog)
+                .accessibility_id("confirmation")
+                .aria_label(self.description.message.clone())
+                .w(px(width.min(viewport_width - 40.0)))
+                .p(px(24.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(rgb(p.border))
+                .shadow_lg()
+                .bg(rgb(p.bg_base))
+                .text_color(rgb(p.text_primary))
+                .font_family("Segoe UI")
+                .text_size(px(16.0))
+                .flex()
+                .flex_col()
+                .gap(px(24.0))
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    match event.keystroke.key.as_str() {
+                        "escape" => this.answer(0, cx),
+                        "tab" | "left" | "right" => {
+                            let current = this
+                                .focus
+                                .iter()
+                                .position(|f| f.is_focused(window))
+                                .unwrap_or(0);
+                            let n = this.focus.len();
+                            let backwards =
+                                event.keystroke.key == "left" || event.keystroke.modifiers.shift;
+                            window.focus(
+                                &this.focus[(current + if backwards { n - 1 } else { 1 }) % n],
+                                cx,
+                            );
+                            cx.notify();
                         }
-                        cx.stop_propagation();
-                    }))
-                    .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, cx| {
-                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                            cx.stop_propagation();
-                            this.answer(this.selected, cx);
-                        }
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_start()
-                            .gap(px(14.0))
-                            .pb(px(20.0))
-                            .border_b_1()
-                            .border_color(rgb(p.border))
-                            .child(icon(icon_name, 26.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_size(px(23.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(self.description.message.clone()),
-                            ),
-                    )
-                    .child(body)
-                    .child(div().flex().gap(px(16.0)).pt(px(8.0)).children(buttons)),
-            )
+                        _ => return,
+                    }
+                    cx.stop_propagation();
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(14.0))
+                        .pb(px(20.0))
+                        .border_b_1()
+                        .border_color(rgb(p.border))
+                        .child(icon(icon_name, 26.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(23.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(self.description.message.clone()),
+                        ),
+                )
+                .child(body)
+                .child(div().flex().gap(px(16.0)).pt(px(8.0)).children(buttons)),
+        )
     }
+}
+
+/// Hiding background accessibility nodes does not remove pointer hit targets.
+pub(super) fn modal_backdrop() -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
+        .bg(rgba(0x00000055))
+        .flex()
+        .items_center()
+        .justify_center()
 }

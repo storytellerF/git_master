@@ -12,7 +12,6 @@ pub struct OperationTarget {
 pub struct BlockedAction {
     pub target: OperationTarget,
     pub fields: Vec<(String, String)>,
-    pub selected: usize,
     pub title: String,
     pub error: String,
     pub guidance: String,
@@ -33,7 +32,10 @@ impl GitMasterApp {
         recovery: Recovery,
     ) {
         self.branch_picker = None;
-        self.workspace_menu_open = false;
+        // A pending operation can fail while the menu owns keyboard focus.
+        // Preserve its trigger for dismissal, never the disappearing menu item.
+        self.blocked_origin = self.workspace_trigger().cloned();
+        self.workspace_origin = None;
         self.close_context_menu();
         self.blocked_focus = None;
         self.blocked_action = Some(BlockedAction {
@@ -42,7 +44,6 @@ impl GitMasterApp {
                 ("当前分支".into(), target.branch.clone()),
             ],
             target,
-            selected: 0,
             title: title.into(),
             error: crate::operation_log::redact(&error.into()),
             guidance: guidance.into(),
@@ -97,6 +98,7 @@ impl GitMasterApp {
     }
     pub(crate) fn render_blocked_action(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let state = self.blocked_action.as_ref()?;
+        let focus = self.blocked_focus.as_ref()?;
         let p = theme::palette();
         let label = match state.recovery {
             Recovery::Changes => "查看变更",
@@ -104,48 +106,26 @@ impl GitMasterApp {
             Recovery::Terminal(_) => "打开终端",
         };
         Some(
-            div()
-                .absolute()
-                .occlude()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .inset_0()
-                .bg(rgba(0x00000055))
-                .flex()
-                .items_center()
-                .justify_center()
+            super::confirmation::modal_backdrop()
                 .child(
                     div()
-                        .track_focus(self.blocked_focus.as_ref()?)
-                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        .id("blocked-dialog")
+                        .accessibility_id("blocked-dialog")
+                        .role(Role::AlertDialog)
+                        .aria_label(state.title.clone())
+                        .aria_description(state.error.clone())
+                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                             match event.keystroke.key.as_str() {
-                                "escape" => {
-                                    this.blocked_action = None;
-                                }
+                                "escape" => this.blocked_action = None,
                                 "tab" | "left" | "right" => {
-                                    if let Some(s) = &mut this.blocked_action {
-                                        s.selected = 1 - s.selected;
+                                    if let Some(buttons) = &this.blocked_focus {
+                                        window.focus(
+                                            &buttons[usize::from(buttons[0].is_focused(window))],
+                                            cx,
+                                        );
                                     }
                                 }
-                                "enter" | "space" => {}
-                                _ => return,
-                            }
-                            cx.stop_propagation();
-                            cx.notify();
-                        }))
-                        .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, cx| {
-                            match event.keystroke.key.as_str() {
-                                "enter" | "space" => {
-                                    if this
-                                        .blocked_action
-                                        .as_ref()
-                                        .is_some_and(|s| s.selected == 1)
-                                    {
-                                        this.recover_blocked(cx);
-                                    } else {
-                                        this.blocked_action = None;
-                                    }
-                                }
-                                _ => return,
+                                _ => {}
                             }
                             cx.stop_propagation();
                             cx.notify();
@@ -187,6 +167,9 @@ impl GitMasterApp {
                         )
                         .children(state.fields.iter().map(|(label, value)| {
                             div()
+                                .id(ElementId::Name(label.clone().into()))
+                                .role(Role::Group)
+                                .aria_label(format!("{label} {value}"))
                                 .flex()
                                 .gap(px(12.0))
                                 .text_size(px(16.0))
@@ -221,52 +204,50 @@ impl GitMasterApp {
                                 .flex()
                                 .gap(px(16.0))
                                 .child(
-                                    self.track(
-                                        "blocked-close",
-                                        div()
-                                            .id("blocked-close")
-                                            .flex_1()
-                                            .p(px(10.0))
-                                            .border_1()
-                                            .border_color(rgb(if state.selected == 0 {
-                                                p.accent
-                                            } else {
-                                                p.border
-                                            }))
-                                            .rounded(px(4.0))
-                                            .text_center()
-                                            .cursor_pointer()
-                                            .child("关闭")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.blocked_action = None;
-                                                cx.notify();
-                                            })),
-                                    ),
+                                    div()
+                                        .id("blocked-close")
+                                        .role(Role::Button)
+                                        .aria_label("关闭")
+                                        .accessibility_id("blocked-close")
+                                        .track_focus(&focus[0])
+                                        .flex_1()
+                                        .p(px(10.0))
+                                        .border_1()
+                                        .border_color(rgb(p.border))
+                                        .focus(|s| s.border_color(rgb(p.accent)))
+                                        .rounded(px(4.0))
+                                        .text_center()
+                                        .cursor_pointer()
+                                        .child("关闭")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.blocked_action = None;
+                                            cx.notify();
+                                        }))
+                                        .into_any_element(),
                                 )
                                 .child(
-                                    self.track(
-                                        "blocked-recover",
-                                        div()
-                                            .id("blocked-recover")
-                                            .flex_1()
-                                            .p(px(10.0))
-                                            .border_2()
-                                            .border_color(rgb(if state.selected == 1 {
-                                                p.text_primary
-                                            } else {
-                                                p.accent
-                                            }))
-                                            .bg(rgb(p.accent_fill))
-                                            .text_color(rgb(0xffffff))
-                                            .rounded(px(4.0))
-                                            .text_center()
-                                            .cursor_pointer()
-                                            .child(label)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.recover_blocked(cx);
-                                                cx.notify();
-                                            })),
-                                    ),
+                                    div()
+                                        .id("blocked-recover")
+                                        .role(Role::Button)
+                                        .aria_label(label)
+                                        .accessibility_id("blocked-recover")
+                                        .track_focus(&focus[1])
+                                        .flex_1()
+                                        .p(px(10.0))
+                                        .border_2()
+                                        .border_color(rgb(p.border))
+                                        .focus(|s| s.border_color(rgb(p.text_primary)))
+                                        .bg(rgb(p.accent_fill))
+                                        .text_color(rgb(0xffffff))
+                                        .rounded(px(4.0))
+                                        .text_center()
+                                        .cursor_pointer()
+                                        .child(label)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.recover_blocked(cx);
+                                            cx.notify();
+                                        }))
+                                        .into_any_element(),
                                 ),
                         ),
                 )

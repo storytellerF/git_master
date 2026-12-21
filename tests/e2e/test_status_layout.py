@@ -1,14 +1,14 @@
 """All task details expand above the same anchored status footer."""
 import pytest
 from driver import find
-from test_sync import remote_fixture
+from git_fixtures import remote_fixture
 from test_task_status import screenshot
 
 
 def assert_footer_at_bottom(tree):
     footer = find(tree, "status-footer")["bounds"]
     root = find(tree, "root")["bounds"]
-    assert abs(footer["y"] + footer["height"] - root["height"]) <= 1
+    assert abs(footer["y"] + footer["height"] - root["y"] - root["height"]) <= 1
     return footer
 
 

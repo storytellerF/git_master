@@ -1,5 +1,6 @@
 use super::focus_visibility::KeyboardFocusStyle;
 use super::icons::icon;
+use super::popup::Disclosure;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
@@ -42,7 +43,7 @@ impl GitMasterApp {
             && !self.history_host.is_loading()
             && self.branch_picker.is_none()
             && self.context_menu.is_none()
-            && !self.workspace_menu_open
+            && self.workspace_origin.is_none()
             && self.remote_menu.is_none()
             && !self.remote_picker_open
             && !self.overview_ref_picker
@@ -191,7 +192,6 @@ impl GitMasterApp {
 
         let can_fetch = !self.busy && !self.scanning && !self.repos.is_empty();
         let fetch_btn = div()
-            .id("fetch-all-btn")
             .flex_shrink_0()
             .px(px(12.0))
             .py(px(7.0))
@@ -211,22 +211,33 @@ impl GitMasterApp {
             .items_center()
             .gap(px(10.0))
             .child(icon("refresh", 18.0))
-            .child("全部 Fetch")
-            .when(can_fetch, |button| {
-                button
-                    .focusable()
-                    .tab_stop(true)
-                    .keyboard_focus(|s| s.border_1().border_color(rgb(theme::palette().accent)))
-                    .active(|s| s.bg(rgb(theme::palette().bg_overlay)))
-                    .cursor_pointer()
-            })
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.close_popup(super::popup::PopupKind::Workspace, window);
-                this.run_batch(crate::batch_ops::BatchAction::Fetch, cx)
-            }));
+            .child("全部 Fetch");
+        let fetch_btn = if !can_fetch {
+            super::semantics::disabled(
+                "fetch-all-btn",
+                "全部 Fetch",
+                "扫描中、任务忙或仓库为空",
+                fetch_btn,
+            )
+        } else {
+            fetch_btn
+                .id("fetch-all-btn")
+                .accessibility_id("fetch-all-btn")
+                .role(Role::Button)
+                .aria_label("全部 Fetch")
+                .track_focus(&self.workspace_items[1])
+                .tab_stop(true)
+                .keyboard_focus(|s| s.border_1().border_color(rgb(theme::palette().accent)))
+                .active(|s| s.bg(rgb(theme::palette().bg_overlay)))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.close_popup(super::popup::PopupKind::Workspace, window, cx);
+                    this.run_batch(crate::batch_ops::BatchAction::Fetch, cx)
+                }))
+                .into_any_element()
+        };
 
         let main_btn = div()
-            .id("switch-all-main-btn")
             .flex_shrink_0()
             .px(px(12.0))
             .py(px(7.0))
@@ -246,29 +257,44 @@ impl GitMasterApp {
             .items_center()
             .gap(px(10.0))
             .child(icon("git-branch", 18.0))
-            .child("全部切换至默认分支")
-            .when(can_fetch, |button| {
-                button
-                    .focusable()
-                    .tab_stop(true)
-                    .keyboard_focus(|s| s.border_1().border_color(rgb(theme::palette().accent)))
-                    .active(|s| s.bg(rgb(theme::palette().bg_overlay)))
-                    .cursor_pointer()
-            })
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.close_popup(super::popup::PopupKind::Workspace, window);
-                this.confirm_batch_switch(window, cx);
-            }));
+            .child("全部切换至默认分支");
+        let main_btn = if !can_fetch {
+            super::semantics::disabled(
+                "switch-all-main-btn",
+                "全部切换至默认分支",
+                "扫描中、任务忙或仓库为空",
+                main_btn,
+            )
+        } else {
+            main_btn
+                .id("switch-all-main-btn")
+                .accessibility_id("switch-all-main-btn")
+                .role(Role::Button)
+                .aria_label("全部切换至默认分支")
+                .track_focus(&self.workspace_items[2])
+                .tab_stop(true)
+                .keyboard_focus(|s| s.border_1().border_color(rgb(theme::palette().accent)))
+                .active(|s| s.bg(rgb(theme::palette().bg_overlay)))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.close_popup(super::popup::PopupKind::Workspace, window, cx);
+                    this.confirm_batch_switch(window, cx);
+                }))
+                .into_any_element()
+        };
 
         let btn = div()
             .id("change-dir-btn")
+            .accessibility_id("change-dir-btn")
+            .role(Role::Button)
+            .aria_label("打开工作区")
             .flex_shrink_0()
             .px(px(13.0))
             .py(px(7.0))
             .bg(rgb(theme::palette().bg_elevated))
             .text_color(rgb(theme::palette().text_primary))
             .rounded(px(3.0))
-            .focusable()
+            .track_focus(&self.workspace_items[0])
             .tab_stop(true)
             .keyboard_focus(|s| s.border_1().border_color(rgb(theme::palette().accent)))
             .active(|s| s.bg(rgb(theme::palette().bg_overlay)))
@@ -280,7 +306,7 @@ impl GitMasterApp {
             .child(icon("folder", 18.0))
             .child("打开工作区")
             .on_click(cx.listener(|this, _event, window, cx| {
-                this.close_popup(super::popup::PopupKind::Workspace, window);
+                this.close_popup(super::popup::PopupKind::Workspace, window, cx);
                 cx.notify();
                 let receiver = cx.prompt_for_paths(PathPromptOptions {
                     files: false,
@@ -305,6 +331,33 @@ impl GitMasterApp {
         let popup = super::popup::PopupBoundary::new(self, super::popup::PopupKind::Workspace);
         let mut menu = div()
             .id("workspace-menu-popup")
+            .accessibility_id("workspace-menu-popup")
+            .role(Role::Menu)
+            .aria_label("工作区")
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                let backwards = match event.keystroke.key.as_str() {
+                    "up" => true,
+                    "down" => false,
+                    "tab" => event.keystroke.modifiers.shift,
+                    _ => return,
+                };
+                let items = &this.workspace_items;
+                let current = items.iter().position(|f| f.is_focused(window)).unwrap_or(0);
+                for offset in 1..=items.len() {
+                    let i = (current
+                        + if backwards {
+                            items.len() - offset
+                        } else {
+                            offset
+                        })
+                        % items.len();
+                    if can_fetch || !matches!(i, 1 | 2) {
+                        window.focus(&items[i], cx);
+                        break;
+                    }
+                }
+                cx.stop_propagation();
+            }))
             .occlude()
             .on_click(|_, _, cx| cx.stop_propagation())
             .absolute()
@@ -320,31 +373,32 @@ impl GitMasterApp {
             .border_color(rgb(theme::palette().border))
             .rounded(px(4.0))
             .shadow_md()
-            .child(self.track("change-dir-btn", btn))
-            .child(self.track("fetch-all-btn", fetch_btn))
-            .child(self.track("switch-all-main-btn", main_btn))
+            .child(btn.into_any_element())
+            .child(fetch_btn.into_any_element())
+            .child(main_btn.into_any_element())
             .child(
-                self.track(
-                    "open-logs-btn",
-                    div()
-                        .id("open-logs-btn")
-                        .p(px(12.0))
-                        .focusable()
-                        .tab_stop(true)
-                        .keyboard_focus(|s| s.border_1().border_color(rgb(theme::palette().accent)))
-                        .active(|s| s.bg(rgb(theme::palette().bg_overlay)))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(icon("file", 18.0))
-                        .child("操作日志")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.close_popup(super::popup::PopupKind::Workspace, window);
-                            this.open_logs(cx);
-                            cx.notify();
-                        })),
-                ),
+                div()
+                    .id("open-logs-btn")
+                    .accessibility_id("open-logs-btn")
+                    .role(Role::MenuItem)
+                    .aria_label("操作日志")
+                    .p(px(12.0))
+                    .track_focus(&self.workspace_items[3])
+                    .tab_stop(true)
+                    .keyboard_focus(|s| s.border_1().border_color(rgb(theme::palette().accent)))
+                    .active(|s| s.bg(rgb(theme::palette().bg_overlay)))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(icon("file", 18.0))
+                    .child("操作日志")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_popup(super::popup::PopupKind::Workspace, window, cx);
+                        this.open_logs(cx);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
             );
         if !self.recent_workspaces.is_empty() {
             menu = menu.child(
@@ -360,33 +414,36 @@ impl GitMasterApp {
                 let id = format!("recent-workspace-{index}");
                 let label = path.display().to_string();
                 menu = menu.child(
-                    self.track(
-                        &id,
-                        div()
-                            .id(ElementId::Name(id.clone().into()))
-                            .px(px(12.0))
-                            .py(px(8.0))
-                            .text_size(px(14.0))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .focusable()
-                            .tab_stop(true)
-                            .keyboard_focus(|s| {
-                                s.border_1().border_color(rgb(theme::palette().accent))
-                            })
-                            .active(|s| s.bg(rgb(theme::palette().bg_overlay)))
-                            .cursor_pointer()
-                            .child(label)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.close_popup(super::popup::PopupKind::Workspace, window);
-                                this.start_scan(path.clone(), cx);
-                            })),
-                    ),
+                    div()
+                        .id(ElementId::Name(id.clone().into()))
+                        .accessibility_id(id.clone())
+                        .role(Role::MenuItem)
+                        .aria_label(label.clone())
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .text_size(px(14.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .track_focus(&self.workspace_items[4 + index])
+                        .tab_stop(true)
+                        .keyboard_focus(|s| s.border_1().border_color(rgb(theme::palette().accent)))
+                        .active(|s| s.bg(rgb(theme::palette().bg_overlay)))
+                        .cursor_pointer()
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.close_popup(super::popup::PopupKind::Workspace, window, cx);
+                            this.start_scan(path.clone(), cx);
+                        }))
+                        .into_any_element(),
                 );
             }
         }
         let header = div()
+            .id("top-bar")
+            .role(Role::Group)
+            .aria_label("工作区工具栏")
+            .accessibility_id("top-bar")
             .flex()
             .flex_shrink_0()
             .items_center()
@@ -417,36 +474,60 @@ impl GitMasterApp {
                     div()
                         .relative()
                         .child(
-                            self.track(
-                                "workspace-menu",
-                                div()
-                                    .id("workspace-menu")
-                                    .track_focus(&popup.focus)
-                                    .py(px(9.0))
-                                    .border_1()
-                                    .border_color(rgba(0x00000000))
-                                    .focusable()
-                                    .tab_stop(true)
-                                    .keyboard_focus(|s| {
-                                        s.border_1().border_color(rgb(theme::palette().accent))
-                                    })
-                                    .active(|s| s.bg(rgb(theme::palette().bg_overlay)))
-                                    .cursor_pointer()
-                                    .text_size(px(18.0))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(12.0))
-                                    .child(icon("stack-2", 20.0))
-                                    .child(dir_label)
-                                    .child(icon("chevron-down", 16.0))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.workspace_menu_open = !this.workspace_menu_open;
+                            div()
+                                .id("workspace-menu")
+                                .accessibility_id("workspace-menu")
+                                .role(Role::Button)
+                                .aria_label(dir_label.clone())
+                                .aria_description(
+                                    self.parent_dir
+                                        .as_ref()
+                                        .map(|p| p.display().to_string())
+                                        .unwrap_or_default(),
+                                )
+                                .track_focus(&popup.focus)
+                                .py(px(6.0))
+                                .border_1()
+                                .border_color(rgba(0x00000000))
+                                .focusable()
+                                .tab_stop(true)
+                                .keyboard_focus(|s| {
+                                    s.border_1().border_color(rgb(theme::palette().accent))
+                                })
+                                .active(|s| s.bg(rgb(theme::palette().bg_overlay)))
+                                .cursor_pointer()
+                                .text_size(px(18.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(12.0))
+                                .child(icon("stack-2", 20.0))
+                                .child(dir_label)
+                                .child(icon("chevron-down", 16.0))
+                                .disclosure(
+                                    self.workspace_origin.is_some(),
+                                    cx,
+                                    |this, open, window, cx| {
+                                        if open {
+                                            this.open_workspace_menu(
+                                                super::popup::WorkspaceOrigin::Top,
+                                                window,
+                                                cx,
+                                            );
+                                        } else {
+                                            this.close_popup(
+                                                super::popup::PopupKind::Workspace,
+                                                window,
+                                                cx,
+                                            );
+                                        }
                                         cx.notify();
-                                    })),
-                            ),
+                                    },
+                                )
+                                .into_any_element(),
                         )
                         .children(
-                            self.workspace_menu_open
+                            self.workspace_origin
+                                .is_some()
                                 .then(|| deferred(popup.observe(menu))),
                         ),
                     cx,
@@ -537,7 +618,11 @@ impl GitMasterApp {
         )
     }
 
-    pub(crate) fn render_task_status(&self, cx: &mut Context<'_, Self>) -> Option<AnyElement> {
+    pub(crate) fn render_task_status(
+        &self,
+        modal: bool,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<AnyElement> {
         let appending = self.history_host.is_loading();
         let running =
             self.busy || self.scanning || self.loading_detail || self.worktree_loading || appending;
@@ -573,6 +658,16 @@ impl GitMasterApp {
             theme::palette().green
         };
         let mut strip = div()
+            .id("task-status")
+            .role(Role::Status)
+            .aria_label(format!(
+                "{} · 通知 {} · {}",
+                if running { "进行中" } else { "空闲" },
+                self.status_revision,
+                summary
+            ))
+            .accessibility_id("status-message")
+            .aria_description(self.status_message.clone().unwrap_or_default())
             .flex()
             .flex_col()
             .flex_shrink_0()
@@ -626,68 +721,66 @@ impl GitMasterApp {
                     }),
             )
             .child(
-                self.track(
-                    "status-summary",
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .text_size(px(15.0))
-                        .text_color(rgb(theme::palette().text_primary))
-                        .text_ellipsis()
-                        .child(summary),
-                ),
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(px(15.0))
+                    .text_color(rgb(theme::palette().text_primary))
+                    .text_ellipsis()
+                    .id("status-summary")
+                    .role(Role::Group)
+                    .aria_label(summary.clone())
+                    .accessibility_id("status-summary")
+                    .child(summary)
+                    .into_any_element(),
             )
             .when(self.status_message.is_some(), |row| {
                 row.child(
-                    self.track(
-                        "status-toggle",
-                        div()
-                            .id("status-toggle")
-                            .focusable()
-                            .tab_stop(true)
-                            .keyboard_focus(|s| {
-                                s.border_1().border_color(rgb(theme::palette().accent))
-                            })
-                            .active(|s| s.bg(rgb(theme::palette().bg_overlay)))
-                            .cursor_pointer()
-                            .flex_shrink_0()
-                            .text_size(px(15.0))
-                            .text_color(rgb(theme::palette().accent))
-                            .child(if self.status_expanded {
-                                "收起详情"
-                            } else {
-                                "查看详情"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.status_expanded = !this.status_expanded;
-                                cx.notify();
-                            })),
-                    ),
+                    div()
+                        .id("status-toggle")
+                        .accessibility_id("status-toggle")
+                        .role(Role::Button)
+                        .aria_label("任务详情")
+                        .focusable()
+                        .tab_stop(true)
+                        .keyboard_focus(|s| s.border_1().border_color(rgb(theme::palette().accent)))
+                        .active(|s| s.bg(rgb(theme::palette().bg_overlay)))
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .text_size(px(15.0))
+                        .text_color(rgb(theme::palette().accent))
+                        .child(if self.status_expanded {
+                            "收起详情"
+                        } else {
+                            "查看详情"
+                        })
+                        .disclosure(self.status_expanded, cx, |this, open, _, cx| {
+                            this.status_expanded = open;
+                            cx.notify();
+                        })
+                        .into_any_element(),
                 )
                 .child(
-                    self.track(
-                        "status-copy",
-                        div()
-                            .id("status-copy")
-                            .focusable()
-                            .tab_stop(true)
-                            .keyboard_focus(|s| {
-                                s.border_1().border_color(rgb(theme::palette().accent))
-                            })
-                            .active(|s| s.bg(rgb(theme::palette().bg_overlay)))
-                            .cursor_pointer()
-                            .flex_shrink_0()
-                            .text_size(px(15.0))
-                            .text_color(rgb(theme::palette().text_subtle))
-                            .child("复制")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(message) = &this.status_message {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        message.clone(),
-                                    ));
-                                }
-                            })),
-                    ),
+                    div()
+                        .id("status-copy")
+                        .accessibility_id("status-copy")
+                        .role(Role::Button)
+                        .aria_label("复制任务详情")
+                        .focusable()
+                        .tab_stop(true)
+                        .keyboard_focus(|s| s.border_1().border_color(rgb(theme::palette().accent)))
+                        .active(|s| s.bg(rgb(theme::palette().bg_overlay)))
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .text_size(px(15.0))
+                        .text_color(rgb(theme::palette().text_subtle))
+                        .child("复制")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(message) = &this.status_message {
+                                cx.write_to_clipboard(ClipboardItem::new_string(message.clone()));
+                            }
+                        }))
+                        .into_any_element(),
                 )
             })
             .child(
@@ -698,58 +791,71 @@ impl GitMasterApp {
                     .child(chrono::Local::now().format("%Y-%m-%d").to_string()),
             );
         if self.status_expanded && self.batch_result.is_some() {
-            strip = strip.child(self.render_batch_results(cx));
+            strip = strip.child(super::semantics::background(
+                "inert-batch",
+                self.render_batch_results(cx),
+                modal,
+            ));
         }
         if self.status_expanded
             && self.batch_result.is_none()
             && let Some(message) = &self.status_message
         {
             strip = strip.child(
-                self.track(
-                    "status-details",
-                    div()
-                        .id("status-details")
-                        .h(px(160.0))
-                        .flex_shrink_0()
-                        .overflow_y_scroll()
-                        .overflow_x_scroll()
-                        .px(px(16.0))
-                        .py(px(10.0))
-                        .bg(rgb(theme::palette().bg_base))
-                        .font_family(if cfg!(windows) {
-                            "Consolas"
-                        } else if cfg!(target_os = "macos") {
-                            "Menlo"
-                        } else {
-                            "monospace"
-                        })
-                        .text_size(px(15.0))
-                        .text_color(rgb(theme::palette().text_subtle))
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div().flex_shrink_0().child(
+                div()
+                    .id("status-details")
+                    .accessibility_id("status-details")
+                    .role(Role::Group)
+                    .aria_label("任务详情")
+                    .h(px(160.0))
+                    .flex_shrink_0()
+                    .overflow_y_scroll()
+                    .overflow_x_scroll()
+                    .px(px(16.0))
+                    .py(px(10.0))
+                    .bg(rgb(theme::palette().bg_base))
+                    .font_family(if cfg!(windows) {
+                        "Consolas"
+                    } else if cfg!(target_os = "macos") {
+                        "Menlo"
+                    } else {
+                        "monospace"
+                    })
+                    .text_size(px(15.0))
+                    .text_color(rgb(theme::palette().text_subtle))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div().flex_shrink_0().child(
+                            message
+                                .rsplit_once('\n')
+                                .map_or("", |(body, _)| body)
+                                .to_owned(),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .id("status-detail-end")
+                            .role(Role::Status)
+                            .accessibility_id("status-detail-end")
+                            .aria_label(message.rsplit('\n').next().unwrap_or_default().to_owned())
+                            .flex_shrink_0()
+                            .child(
                                 message
                                     .rsplit_once('\n')
-                                    .map_or("", |(body, _)| body)
+                                    .map_or(message.as_str(), |(_, end)| end)
                                     .to_owned(),
-                            ),
-                        )
-                        .child(
-                            self.track(
-                                "status-detail-end",
-                                div().flex_shrink_0().child(
-                                    message
-                                        .rsplit_once('\n')
-                                        .map_or(message.as_str(), |(_, end)| end)
-                                        .to_owned(),
-                                ),
-                            ),
-                        ),
-                ),
+                            )
+                            .into_any_element(),
+                    )
+                    .into_any_element(),
             );
         }
         let mut footer = div()
+            .id("status-footer")
+            .role(Role::Group)
+            .aria_label("任务状态")
+            .accessibility_id("status-footer")
             .flex()
             .flex_col()
             .flex_shrink_0()
@@ -761,9 +867,15 @@ impl GitMasterApp {
             .child(row);
         if running {
             footer = footer.child(
-                self.track(
-                    "task-activity",
-                    div().h(px(2.0)).flex_shrink_0().w_full().with_animation(
+                div()
+                    .id("task-activity")
+                    .role(Role::ProgressIndicator)
+                    .aria_label("正在执行")
+                    .accessibility_id("task-activity")
+                    .h(px(2.0))
+                    .flex_shrink_0()
+                    .w_full()
+                    .with_animation(
                         "task-activity",
                         Animation::new(std::time::Duration::from_millis(1400))
                             .repeat()
@@ -771,11 +883,15 @@ impl GitMasterApp {
                         |element, opacity| {
                             element.bg(rgb(theme::palette().accent)).opacity(opacity)
                         },
-                    ),
-                ),
+                    )
+                    .into_any_element(),
             );
         }
-        strip = strip.child(self.track("status-footer", footer));
+        strip = strip.child(super::semantics::background(
+            "inert-footer",
+            footer.into_any_element(),
+            modal,
+        ));
         Some(strip.into_any_element())
     }
 }

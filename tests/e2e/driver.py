@@ -2,9 +2,8 @@
 from __future__ import annotations
 import ctypes
 import json
-import os
 from pathlib import Path
-import socket
+from accessibility import snapshot
 import subprocess
 import sys
 import time
@@ -25,10 +24,10 @@ def text(tree):
 
 
 def status(tree):
-    return text(find(tree, "status-message") or {})
+    return (find(tree, "status-message") or {}).get("text", "")
 
 
-def wait_for(predicate, *, timeout=15, description="condition"):
+def wait_for(predicate, *, timeout=15, description="condition", transient=(OSError, ValueError, KeyError)):
     deadline = time.monotonic() + timeout
     last = None
     while time.monotonic() < deadline:
@@ -36,58 +35,54 @@ def wait_for(predicate, *, timeout=15, description="condition"):
             value = predicate()
             if value:
                 return value
-        except (OSError, ValueError, KeyError) as error:
+        except transient as error:
             last = error
         time.sleep(0.05)
     raise AssertionError(f"Timed out waiting for {description}; last error: {last}")
 
 
 class App:
-    def __init__(self, binary, workspace, artifacts, env, *, wait_scan=True):
+    def __init__(self, binary, workspace, artifacts, env, *, wait_scan=True, state_link=None, process_env=None):
+        from contextlib import ExitStack
+        self.listeners = ExitStack()
         self.artifacts = artifacts
         artifacts.mkdir(parents=True, exist_ok=True)
         self.output = (artifacts / "app.log").open("wb")
-        with socket.socket() as reserve:
-            reserve.bind(("127.0.0.1", 0))
-            self.port = reserve.getsockname()[1]
+        self.window_title = "Git Master"
         config_dir = (artifacts / "git-config").resolve()
         config_dir.mkdir(exist_ok=True)
-        self.proc = subprocess.Popen([str(binary)], env={**env, "GIT_MASTER_OPEN_DIR": str(workspace),
-            "GIT_MASTER_RPC_PORT": str(self.port),
-            "GIT_MASTER_TEST_CONFIG_DIR": str(config_dir),
-            "LOCALAPPDATA": str((artifacts / "state").resolve())},
+        config = config_dir / ".gitconfig"
+        config.touch()
+        state = (artifacts / "state").resolve()
+        if state_link:
+            import tempfile
+            link, attach = state_link
+            state.mkdir(exist_ok=True)
+            attach(Path(tempfile.mkdtemp(dir=state)) / "old")
+            state = link
+        args = [str(binary)] if workspace is None else [str(binary), str(workspace)]
+        self.proc = subprocess.Popen(args, env={**env, **(process_env or {}),
+            "GIT_CONFIG_GLOBAL": str(config), "GIT_CONFIG_NOSYSTEM": "1",
+            "APPDATA": str(config_dir), "XDG_CONFIG_HOME": str(config_dir),
+            "LOCALAPPDATA": str(state)},
             stdout=self.output, stderr=subprocess.STDOUT)
         self.last_tree = None
         self.window = None
-        self.rpc_id = 0
         try:
-            wait_for(lambda: self.tree(), description="application RPC/frame")
+            wait_for(lambda: self.tree(), description="application accessibility tree")
             # Xvfb has no window manager to focus new windows. GPUI can keep an
             # unfocused window idle, so focus before waiting for painted controls.
             self.window_geometry()
-            if wait_scan:
-                self.wait(lambda tree: str(workspace) in text(tree) and not tree["state"]["scanning"], "workspace scan")
+            if wait_scan and workspace is not None:
+                self.wait(lambda tree: (find(tree, "workspace-menu") or {}).get("text") == workspace.name and not tree["state"]["scanning"], "workspace scan")
         except BaseException:
             self.save_failure()
             self.close()
             raise
 
-    def rpc(self, method, params=None):
-        self.rpc_id += 1
-        with socket.create_connection(("127.0.0.1", self.port), timeout=2) as connection:
-            connection.settimeout(4)
-            with connection.makefile("rwb") as channel:
-                channel.write((json.dumps({"jsonrpc": "2.0", "id": self.rpc_id,
-                    "method": method, "params": params or {}}) + "\n").encode())
-                channel.flush()
-                response = json.loads(channel.readline())
-        assert response.get("id") == self.rpc_id, response
-        assert "error" not in response, response
-        return response.get("result")
-
     def tree(self):
         assert self.proc.poll() is None, f"Application exited {self.proc.returncode}; see {self.artifacts / 'app.log'}"
-        tree = self.rpc("get_view_tree")
+        tree = snapshot(self.proc.pid, self.window_title)
         if tree:
             self.last_tree = tree
         return tree
@@ -182,18 +177,52 @@ class App:
             return tuple(int(values[key]) for key in ("X", "Y", "WIDTH", "HEIGHT"))
         raise AssertionError("Desktop input currently supports Windows and Linux/X11")
 
-    def point(self, node_id, fraction=(0.5, 0.5)):
+    def resize_client(self, width, height):
+        _, _, physical_width, physical_height = self.window_geometry()
+        scale = self.scale()
+        if sys.platform == "win32":
+            from ctypes import wintypes
+            user32 = ctypes.windll.user32
+            rectangle = wintypes.RECT()
+            user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+            assert user32.GetWindowRect(self.window, ctypes.byref(rectangle))
+            frame_width = rectangle.right - rectangle.left - physical_width
+            frame_height = rectangle.bottom - rectangle.top - physical_height
+            assert user32.SetWindowPos(self.window, 0, 0, 0,
+                round(width * scale) + frame_width, round(height * scale) + frame_height, 0x0002 | 0x0004)
+        else:
+            subprocess.run(["xdotool", "windowsize", str(self.window),
+                str(round(width * scale)), str(round(height * scale))], check=True, timeout=3)
+
+    def scale(self):
+        if sys.platform != "win32":
+            return 1.0
+        from ctypes import wintypes
+        get_dpi = ctypes.windll.user32.GetDpiForWindow
+        get_dpi.argtypes = [wintypes.HWND]
+        dpi = get_dpi(self.window)
+        assert dpi > 0
+        return dpi / 96.0
+
+    def point(self, node_id, fraction=(0.5, 0.5), *, scroll=False):
         # Importing on Windows sets process DPI awareness before translating coordinates.
         import pyautogui
         pyautogui.PAUSE = 0.05
-        tree = self.wait(lambda tree: (node := find(tree, node_id)) and node.get("interactive") and node.get("bounds"), f"clickable {node_id}")
+        if getattr(self, "probe", None):
+            return self.probe.point(node_id, fraction, scroll)
+        tree = self.wait(lambda tree: (node := find(tree, node_id)) and (scroll or node.get("interactive")) and node.get("bounds"), f"clickable {node_id}")
         bounds = find(tree, node_id)["bounds"]
+        return self.screen_point(node_id, (bounds["x"], bounds["y"], bounds["width"], bounds["height"]), fraction)
+
+    def screen_point(self, node_id, bounds, fraction=(0.5, 0.5)):
+        # UIA and AT-SPI DESKTOP_COORDS already include the client origin.
+        left, top, w, h = bounds
+        assert w > 0 and h > 0, f"{node_id} has no clickable bounds"
         x, y, width, height = self.window_geometry()
-        root = (find(tree, "root") or find(tree, "logs-root"))["bounds"]
-        scale_x, scale_y = width / root["width"], height / root["height"]
-        local_x, local_y = bounds["x"] + bounds["width"] * fraction[0], bounds["y"] + bounds["height"] * fraction[1]
-        assert 0 < local_x < root["width"] and 0 < local_y < root["height"], f"{node_id} outside viewport"
-        return round(x + local_x * scale_x), round(y + local_y * scale_y)
+        px = round(left + w * fraction[0])
+        py = round(top + h * fraction[1])
+        assert x <= px < x + width and y <= py < y + height, f"{node_id} outside viewport"
+        return px, py
 
     def click(self, node_id, *, button="left", await_operation=True):
         import pyautogui
@@ -217,6 +246,10 @@ class App:
         if picker and not (self.node(node_id) or {}).get("bounds"):
             self.click(picker, await_operation=False)
         position = self.point(node_id)
+        if getattr(self, "probe", None):
+            self.probe.record("click", control=node_id)
+            pyautogui.click(*position, button=button, _pause=False)
+            return
         before = self.tree()
         pyautogui.click(*position, button=button)
         if button == "left" and node_id in ("fetch-all-btn", "switch-all-main-btn"):
@@ -242,12 +275,15 @@ class App:
 
     def drag(self, node_id, dx, dy, *, fraction=(0.5, 0.5)):
         import pyautogui
-        pyautogui.moveTo(*self.point(node_id, fraction))
+        pyautogui.moveTo(*self.point(node_id, fraction, scroll=node_id == "commit-canvas"))
         pyautogui.dragRel(dx, dy, duration=0.4)
 
     def scroll(self, node_id, steps):
         import pyautogui
-        pyautogui.moveTo(*self.point(node_id, (0.9, 0.7)))
+        point = self.point(node_id, (0.9, 0.7), scroll=True)
+        if getattr(self, "probe", None):
+            self.probe.record("wheel", control=node_id, point=point, steps=steps)
+        pyautogui.moveTo(*point)
         # PyAutoGUI 0.9.54 forwards raw wheel units on Windows; one notch is 120.
         pyautogui.scroll(steps * 120 if sys.platform == "win32" else steps)
 
@@ -267,12 +303,12 @@ class App:
         self.click(f"change-{action}-{entry['index']}")
 
     def prompt(self, accept, *, await_operation=True):
-        tree = self.wait(lambda tree: find(tree, "test-prompt"), "confirmation dialog")
+        tree = self.wait(lambda tree: find(tree, "confirmation"), "confirmation dialog")
         revision = tree["state"]["status_revision"]
-        self.click(f"test-prompt-answer-{1 if accept else 0}")
+        self.click(f"confirmation-answer-{1 if accept else 0}")
         if not await_operation:
-            return self.wait(lambda tree: not find(tree, "test-prompt"), "answered confirmation")
-        self.wait(lambda tree: self.idle(tree) and not find(tree, "test-prompt"), "confirmation completion")
+            return self.wait(lambda tree: not find(tree, "confirmation"), "answered confirmation")
+        self.wait(lambda tree: self.idle(tree) and not find(tree, "confirmation"), "confirmation completion")
         return self.wait_completion(revision)
 
     def save_failure(self):
@@ -291,26 +327,31 @@ class App:
             (self.artifacts / "screenshot-error.txt").write_text(str(error), encoding="utf-8")
 
         try:
-            logs = self.rpc("get_logs_view_tree")
-            if logs:
-                (self.artifacts / "logs-view-tree.json").write_text(json.dumps(logs, ensure_ascii=False, indent=2), encoding="utf-8")
-                import copy
-                log_window = copy.copy(self)
-                log_window.window_title = "Git Master · 操作日志"
-                x, y, width, height = log_window.window_geometry()
-                pyautogui.screenshot(region=(x, y, width, height)).save(self.artifacts / "logs-window.png")
+            import copy
+            import pyautogui
+            log_window = copy.copy(self)
+            log_window.window_title = "Git Master · 操作日志"
+            x, y, width, height = log_window.window_geometry()
+            pyautogui.screenshot(region=(x, y, width, height)).save(self.artifacts / "logs-window.png")
         except Exception as error:
-            (self.artifacts / "logs-diagnostics-error.txt").write_text(str(error), encoding="utf-8")
+            (self.artifacts / "logs-screenshot-error.txt").write_text(str(error), encoding="utf-8")
+        # The last accepted view and failed attempts are already in native-refresh.jsonl.
+        # A later collection cannot reconstruct the failing frame.
 
     def close(self):
-        if self.proc.poll() is None:
-            self.proc.terminate()
+        try:
+            self.listeners.close()
+        finally:
             try:
-                self.proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.wait(timeout=5)
-        self.output.close()
+                if self.proc.poll() is None:
+                    self.proc.terminate()
+                    try:
+                        self.proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        self.proc.kill()
+                        self.proc.wait(timeout=5)
+            finally:
+                self.output.close()
 
 
 def git(repo, *args, check=True):
@@ -350,5 +391,14 @@ def assert_copied_text(app, button_id, expected):
             "import tkinter,json; r=tkinter.Tk(); r.withdraw(); "
             "print(json.dumps(r.clipboard_get())); r.destroy()"],
             capture_output=True, text=True, timeout=5)
-        return result.returncode == 0 and json.loads(result.stdout) == expected
+        if result.returncode:
+            raise OSError(f"clipboard reader exited with {result.returncode}")
+        actual = json.loads(result.stdout)
+        if actual != expected:
+            # Report lengths and the mismatch position without recording clipboard content.
+            common = next((i for i, (a, b) in enumerate(zip(actual, expected)) if a != b),
+                          min(len(actual), len(expected)))
+            raise ValueError(f"clipboard length {len(actual)}, expected {len(expected)}, "
+                             f"first mismatch {common}, sentinel={actual == 'unchanged clipboard sentinel'}")
+        return True
     wait_for(copied_output, description="complete clipboard output")

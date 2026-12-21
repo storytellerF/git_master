@@ -8,7 +8,7 @@ from driver import App, status
 def snapshot(message, revision=7, busy=False, prompt=False):
     return {"state": {"status_revision": revision, "busy": busy}, "children": [
         {"id": "status-message", "text": message},
-        *([{"id": "test-prompt"}] if prompt else []),
+        *([{"id": "confirmation"}] if prompt else []),
     ]}
 
 
@@ -103,3 +103,64 @@ def test_empty_workspace_menu_action_waits_for_its_dismissal(monkeypatch, action
     monkeypatch.setitem(sys.modules, "pyautogui", SimpleNamespace(click=click))
     app.click(action)
     assert not app.node(action).get("bounds"), "next action must observe a closed menu"
+
+
+@pytest.mark.parametrize("origin", [(0, 0), (80, 120), (80, 88), (-400, 100)])
+@pytest.mark.parametrize("key", ["logs-refresh", "logs-follow"])
+def test_live_desktop_bounds_move_once_with_window(monkeypatch, origin, key):
+    from log_probe import LogProbe
+
+    app = App.__new__(App)
+    button = {"interactive": True, "id": key}
+    app.wait = lambda predicate, description: button
+    probe = LogProbe.__new__(LogProbe)
+    probe.logs = app
+    probe.closed = False
+    probe.record = lambda event, **fields: None
+    clicks = []
+    monkeypatch.setitem(sys.modules, "pyautogui", SimpleNamespace(
+        click=lambda *point, **kwargs: clicks.append(point)))
+    target = SimpleNamespace(enabled=True, can_activate=True,
+                             live_bounds=lambda: tuple(button["bounds"].values()))
+    app.probe = probe
+    app.expected_window = target.window = "current"
+    target.native = SimpleNamespace(clear_cache=lambda: None)
+    probe.nodes = {key: target}
+    app.tree = lambda: pytest.fail("point or click requested a full tree")
+    for x, y in (origin, (origin[0] + 45, origin[1] - 25)):
+        app.window_geometry = lambda: (x, y, 400, 320)
+        button["bounds"] = dict(x=x + 40, y=y + 10, width=60, height=28)
+        assert app.point(key) == (x + 70, y + 24)
+        app.click(key)
+        assert clicks[-1] == (x + 70, y + 24)
+    assert len(clicks) == 2
+
+
+def test_rounded_pointer_cannot_leave_client():
+    app = App.__new__(App)
+    app.window_geometry = lambda: (40, 30, 100, 90)
+    with pytest.raises(AssertionError, match="outside viewport"):
+        app.screen_point("edge", (139, 30, 1, 10))
+
+
+@pytest.mark.parametrize("first", ["fetch-all-btn", "switch-all-main-btn"])
+def test_batch_menu_waits_for_both_items_below_the_popup(first):
+    from test_navigation_gaps import BATCH, batch_ready
+
+    def item(key):
+        return dict(id=key, bounds={"width": 32})
+
+    seen = []
+    def ready(tree):
+        return batch_ready(tree, lambda opened, keys: seen.append((opened, keys)))
+
+    assert not ready({})
+    popup = item("workspace-menu-popup")
+    assert not ready(popup)
+    popup["children"] = [item(first)]
+    assert not ready(dict(children=[popup, *map(item, BATCH)]))
+    assert seen == [(False, []), (True, []), (True, [first])]
+    popup["children"] = list(map(item, BATCH))
+    assert ready(popup)
+    popup["children"][0]["bounds"] = None
+    assert not ready(popup)

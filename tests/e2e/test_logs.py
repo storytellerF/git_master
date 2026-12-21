@@ -1,50 +1,119 @@
 """Open real application logs through desktop controls and verify bounded feedback."""
 from pathlib import Path
-import copy
+import hashlib
 import uuid
 import sys
+import time
 import pytest
-from driver import find, text, make_repo, git, wait_for, assert_copied_text
+from log_probe import LogProbe, revision
+from log_view import TITLE, InterruptedView, bounds, log_root, stable_view
+from contextlib import ExitStack
+from driver import App, find, make_repo, git, wait_for, assert_copied_text
 from test_task_status import screenshot
 
 
+class LogWindow(App):
+    """A second native window in the same process, with one subscription lifetime."""
+
+    def __init__(self, app):
+        self.proc, self.artifacts = app.proc, app.artifacts
+        self.window, self.window_title = None, TITLE
+        root = wait_for(lambda: log_root(self.proc.pid), description="painted log window")
+        self.expected_window = root.window
+        self.window_geometry()
+        if sys.platform == "win32":
+            assert self.window == root.window[0]
+        assert not getattr(app, "log_listeners", None), "previous window still bound"
+        self.listeners = app.log_listeners = app.listeners.enter_context(ExitStack())
+        app.log_probe = LogProbe(self)
+
+    def control_bounds(self, key):
+        self.probe.check_window()
+        return self.probe.call("control", key, lambda: bounds(self.probe.nodes[key]))
+
+    def observe(self, **options):
+        started = time.perf_counter()
+        self.probe.pump()
+        view = stable_view(self.probe, **options)
+        if view is None:
+            return None
+        body = view.data.body.encode()
+        record = dict(completed=view.completed, truncated=view.data.truncated, pending=view.pending,
+                      following=view.following, display_rows=view.display_rows, painted_rows=view.painted_rows,
+                      refresh=view.refresh if view.completed else "incomplete", error=bool(view.refresh_error),
+                      stamps=self.probe.last_trace, size=len(body), sha256=hashlib.sha256(body).hexdigest())
+        if view.viewport:
+            record.update(root=view.window.root, scale=view.scale, clip_y=view.viewport["y"], clip_height=view.viewport["height"])
+            if view.end:
+                rect = view.end["bounds"]
+                record.update(end_y=rect["y"], end_height=rect["height"])
+        if view.anchor:
+            index, row, y = anchor(view)
+            record.update(index=index, y=y, row_hash=hashlib.sha256(row.encode()).hexdigest())
+        if view.top:
+            rect = view.top["bounds"]
+            offset = view.viewport["y"] - rect["y"]
+            record.update(top_index=row_index(view.top), top_y=rect["y"], height=rect["height"],
+                          fraction=max(0, offset) / rect["height"], settling=options.get("settling", False))
+        self.probe.record("view", duration_ms=round((time.perf_counter() - started) * 1000, 2), **record)
+        return view
+
+    def wait(self, predicate, description="log display", **options):
+        def observe():
+            view = self.observe(**options)
+            if view and predicate(view):
+                return view
+        return wait_for(observe, description=description, transient=InterruptedView)
+
+    def paint(self, predicate=bool, description="painted log display", **options):
+        return self.wait(predicate, description, paint=True, **options)
+
+
+def row_index(row):
+    return int(row["id"].removeprefix("logs-row-"))
+
+
 def open_logs(app):
-    app.window_title = "Git Master"
     app.click("open-logs-btn")
-    logs = copy.copy(app)
-    logs.window = None
-    logs.window_title = "Git Master · 操作日志"
-    def tree():
-        value = app.rpc("get_logs_view_tree")
-        logs.last_tree = value
-        return value
-    logs.tree = tree
-    logs.wait(lambda t: find(t, "logs-root"), "initial log window paint")
-    logs.window_geometry()  # Xvfb must explicitly activate each new native window.
-    return logs
+    return LogWindow(app)
 
 
 def closed(app):
-    return app.wait(lambda _: app.rpc("get_logs_view_tree") is None, "log window closed")
+    wait_for(lambda: log_root(app.proc.pid) is None, description="log window closed")
+    probe = app.log_probe
+    app.log_listeners.close()
+    assert probe.closed
+    if sys.platform != "win32":
+        assert not probe.wake.active and not probe.wake.inbox and probe.calls.closed
+    app.log_listeners = app.log_probe = None
 
 
 def ready(app, contains):
-    return app.wait(lambda t: find(t, "logs-panel") and find(t, "logs-panel").get("state", {}).get("phase") == "ready"
-        and contains in text(find(t, "logs-content") or {}), "displayed application logs")
+    return app.wait(lambda view: view.data.path and contains in view.data.body,
+                    "displayed application logs", marker=contains)
 
 
 def log_path(app, tree):
-    path = Path(find(tree, "logs-panel")["state"]["path"]).resolve()
+    path = Path(tree.data.path).resolve()
     assert path.is_relative_to((app.artifacts / "state").resolve()), "only isolated test logs may be changed"
     return path
 
 
-def setup(app_factory, isolated_git):
+def setup(app_factory, isolated_git, **options):
     root = isolated_git / "workspace"
     repo = make_repo(root / "project")
-    app = app_factory(root)
+    app = app_factory(root, **options)
     app.select(0, repo)
     return app, repo
+
+
+def manual_result(logs, baseline, path, *, error=False, truncated=False):
+    logs.click("logs-refresh")
+    read = logs.probe.expect("手动刷新", newer_than=baseline, number=baseline + 1,
+                             error=error, pending=False, full=True)
+    assert Path(read["path"]).resolve() == path
+    assert read["truncated"] == truncated
+    return read["text"]
 
 
 @pytest.mark.p1
@@ -56,17 +125,20 @@ def test_application_logs_entry_refresh_copy_and_return(app_factory, isolated_gi
     app.change(repo, "tracked.txt", "stage")
     logs = open_logs(app)
     tree = ready(logs, "worktree operation=stage END success=true")
-    assert "Application started" in text(find(tree, "logs-content"))
+    assert "Application started" in tree.data.body
     assert find(app.tree(), "worktree-content"), "main window stays on Git Change"
     app.click("open-logs-btn")
     logs.window_geometry()  # Exactly one independently titled log window must exist.
     path = log_path(app, tree)
+    baseline = logs.probe.fresh_auto(error=False)
     marker = "LOG_REFRESH_AND_COPY_" + uuid.uuid4().hex
     with path.open("a", encoding="utf-8") as log:
         log.write(marker + "\n")
-    logs.click("logs-refresh")
+    clicked = manual_result(logs, baseline, path)
+    assert marker in clicked
     tree = ready(logs, marker)
-    assert_copied_text(logs, "logs-copy", find(tree, "logs-content")["text"])
+    assert tree.data.body == clicked
+    assert_copied_text(logs, "logs-copy", tree.data.body)
     screenshot(logs, "application-logs.png")
     logs.click("logs-close")
     closed(app)
@@ -82,16 +154,19 @@ def test_large_logs_are_bounded_and_really_scroll(app_factory, isolated_git):
     logs = open_logs(app)
     tree = ready(logs, "Application started")
     path = log_path(app, tree)
+    baseline = logs.probe.fresh_auto(error=False)
     marker = "FINAL_LOG_ENTRY_" + uuid.uuid4().hex
     path.write_text("".join(f"ENTRY {i}: synthetic log content for scrolling\n" for i in range(12000)) + marker + "\n", encoding="utf-8")
-    logs.click("logs-refresh")
+    clicked = manual_result(logs, baseline, path, truncated=True)
+    assert marker in clicked
     tree = ready(logs, marker)
-    content = find(tree, "logs-content")["text"]
+    assert tree.data.body == clicked
+    content = tree.data.body
     assert len(content.encode("utf-8")) <= 256 * 1024
     assert len(content.splitlines()) <= 2000
     assert "ENTRY 0:" not in content
-    assert find(tree, "logs-panel")["state"]["truncated"]
-    tree = logs.wait(end_visible, "newest log initially followed")
+    assert tree.data.truncated
+    tree = logs.paint(end_visible, "newest log initially followed")
     tree = scroll_up_and_pause(logs, 100)
     before = anchor(tree)[0]
     for _ in range(25):
@@ -100,18 +175,18 @@ def test_large_logs_are_bounded_and_really_scroll(app_factory, isolated_git):
         previous_index = anchor(tree)[0]
         # Keep each native wheel event within Windows' signed 16-bit delta.
         logs.scroll("logs-content", -100)
-        tree = logs.wait(lambda t: end_visible(t) or anchor(t)[0] > previous_index,
+        tree = logs.paint(lambda t: end_visible(t) or anchor(t)[0] > previous_index,
             "log viewport moved after wheel input")
     assert end_visible(tree), "final log entry must be painted inside viewport"
     assert anchor(tree)[0] > before
-    assert text(find(tree, "logs-end")) == marker
+    assert tree.end["text"] == marker
     screenshot(logs, "application-logs-scrolled.png")
 
 
 def anchor(tree):
-    node = find(tree, "logs-visible-anchor")
+    node = tree.anchor
     assert node and node.get("bounds"), "a real fully visible log row must be painted"
-    return node["state"]["index"], node["text"], node["bounds"]["y"]
+    return row_index(node), node["text"], node["bounds"]["y"]
 
 
 def assert_same_anchor(tree, previous):
@@ -128,28 +203,39 @@ def scroll_up_and_pause(logs, steps, *, position=anchor):
 def settled_paused_scroll(logs, *, position=anchor):
     candidate = None
     since = None
+
     def settled(tree):
         nonlocal candidate, since
-        if log_state(tree)["following"] or end_visible(tree):
+        if (tree.following or end_visible(tree)
+                or not (tree.anchor if position is anchor else tree.top)):
+            candidate = since = None
             return False
-        current = position(tree)
-        ticks = log_state(tree)["poll_ticks"]
+        current = (logs.probe.interruptions, tree.window, tree.viewport, tree.data.path, tree.pending,
+                   tree.refresh_error, tree.data.truncated, tree.data.body,
+                   position(tree))
+        ticks = time.monotonic()
         if candidate != current:
             candidate, since = current, ticks
-        # X11 emits one native event per notch. The first paused paint may
-        # precede the rest of the batch. Establish the baseline before changing
-        # files/releasing reads, across two real timer-driven painted frames.
-        return ticks >= since + 2
-    return logs.wait(settled, "native wheel batch settled before log update")
+            return False
+        return ticks - since >= 2
+
+    return logs.paint(settled, "native wheel batch settled before log update", settling=True)
+
+
+def tail_inside(viewport, row, scale, minimum=0):
+    # Native rectangles are screen pixels. Compare in GPUI logical units.
+    bottom = (row["y"] + row["height"] - viewport["y"]) / scale
+    return row["height"] > 0 and 0 < bottom and minimum <= bottom <= viewport["height"] / scale + 0.5
+
+
+def tail_visible(tree, minimum=0):
+    if not tree.viewport or not tree.end or not tree.end.get("bounds"):
+        return False
+    return tail_inside(tree.viewport, tree.end["bounds"], tree.scale, minimum)
 
 
 def end_visible(tree):
-    panel, last = find(tree, "logs-viewport"), find(tree, "logs-end")
-    if not panel or not last or not last.get("bounds"):
-        return False
-    a, b = panel["bounds"], last["bounds"]
-    bottom = b["y"] + b["height"]
-    return b["height"] > 0 and bottom >= a["y"] + 19.2 and bottom <= a["y"] + a["height"] + 0.5
+    return tail_visible(tree, minimum=19.2)
 
 
 @pytest.mark.p1
@@ -158,40 +244,41 @@ def test_missing_logs_and_read_error_can_refresh_and_recover(app_factory, isolat
     logs = open_logs(app)
     tree = ready(logs, "Application started")
     path = log_path(app, tree)
+    baseline = logs.probe.fresh_auto(error=False)
     path.unlink()
-    logs.click("logs-refresh")
-    tree = ready(logs, "No logs recorded today.")
-    assert not find(tree, "logs-copy")["interactive"]
+    empty = "No logs recorded today."
+    assert manual_result(logs, baseline, path) == empty
+    tree = ready(logs, empty)
+    assert not tree.data.copy_enabled
+    baseline = logs.probe.fresh_auto(error=False)
     path.mkdir()
     try:
-        logs.click("logs-refresh")
-        tree = logs.wait(lambda t: log_state(t)["refresh_error"] is not None, "read error shown")
-        assert "Cannot read" in text(find(tree, "logs-refresh-error"))
-        assert find(tree, "logs-content")["text"] == "No logs recorded today."
-        assert find(tree, "logs-close")["bounds"]
-        assert not find(tree, "logs-copy")["interactive"]
+        assert manual_result(logs, baseline, path, error=True) == empty
+        tree = logs.wait(lambda t: t.refresh_error is not None, "read error shown")
+        assert "Cannot read" in tree.data.status
+        assert tree.data.body == "No logs recorded today."
+        assert logs.control_bounds("logs-close")
+        assert not tree.data.copy_enabled
         screenshot(logs, "application-logs-read-error.png")
+        baseline = logs.probe.fresh_auto(error=True)
     finally:
         path.rmdir()
     path.write_text("RECOVERED_LOG_MARKER\n", encoding="utf-8")
-    logs.click("logs-refresh")
-    ready(logs, "RECOVERED_LOG_MARKER")
+    assert manual_result(logs, baseline, path) == "RECOVERED_LOG_MARKER"
+    tree = ready(logs, "RECOVERED_LOG_MARKER")
+    assert tree.refresh_error is None and tree.data.copy_enabled
 
 
 @pytest.mark.p1
-def test_closing_loading_logs_does_not_reopen_on_completion(app_factory, isolated_git, monkeypatch):
-    gate = isolated_git / "log-gate"
-    monkeypatch.setenv("GIT_MASTER_TEST_LOGS_GATE", str(gate))
+def test_closing_loading_logs_does_not_reopen_on_completion(app_factory, isolated_git):
+    from file_lease import hold_open, operation_file
     app, repo = setup(app_factory, isolated_git)
-    gate.mkdir()
-    try:
+    with hold_open(operation_file(app)) as entered:
         logs = open_logs(app)
-        wait_for(lambda: (gate / "entered").exists(), description="log reader held")
-        logs.wait(lambda t: find(t, "logs-panel").get("state", {}).get("phase") == "loading", "log read pending")
+        entered()
+        logs.wait(lambda t: not t.data.path and not t.completed, "log read pending")
         logs.click("logs-close")
         closed(app)
-    finally:
-        (gate / "release").touch()
     logs = open_logs(app)
     ready(logs, "Application started")
     if sys.platform == "win32":
@@ -208,10 +295,6 @@ def test_closing_loading_logs_does_not_reopen_on_completion(app_factory, isolate
     assert Path(app.tree()["state"]["path"]).resolve() == repo.resolve()
 
 
-def log_state(tree):
-    return find(tree, "logs-panel")["state"]
-
-
 def append_lines(path, lines):
     with path.open("a", encoding="utf-8") as log:
         log.write(lines)
@@ -226,29 +309,29 @@ def test_logs_auto_refresh_follow_pause_and_resume(app_factory, isolated_git):
     marker = "AUTO_FOLLOW_" + uuid.uuid4().hex
     append_lines(path, "".join(f"reading entry {i}\n" for i in range(200)) + marker + "\n")
     tree = ready(logs, marker)  # No Refresh click.
-    tree = logs.wait(end_visible, "automatic append followed into view")
-    assert log_state(tree)["following"]
+    tree = logs.paint(end_visible, "automatic append followed into view")
+    assert tree.following
     tree = scroll_up_and_pause(logs, 20)
-    original = find(tree, "logs-content")["text"]
+    original = tree.data.body
     original_anchor = anchor(tree)
-    completed = log_state(tree)["completed_reads"]
+    assert not tree.pending
     next_marker = "PAUSED_APPEND_" + uuid.uuid4().hex
     append_lines(path, next_marker + "\n")
-    tree = logs.wait(lambda t: log_state(t)["pending"] and log_state(t)["completed_reads"] > completed, "new logs read while follow paused")
-    assert find(tree, "logs-content")["text"] == original
+    tree = logs.paint(lambda t: t.pending, "new logs read while follow paused")
+    assert tree.data.body == original
     assert_same_anchor(tree, original_anchor)
     screenshot(logs, "logs-follow-paused.png")
     logs.click("logs-follow")
     tree = ready(logs, next_marker)
-    tree = logs.wait(lambda t: log_state(t)["following"] and end_visible(t), "follow latest button resumes and scrolls")
-    assert not log_state(tree)["pending"]
+    tree = logs.paint(lambda t: t.following and end_visible(t), "follow latest button resumes and scrolls")
+    assert not tree.pending
     logs.scroll("logs-content", 20)
-    logs.wait(lambda t: not log_state(t)["following"], "pause before natural scroll resume")
+    logs.wait(lambda t: not t.following, "pause before natural scroll resume")
     append_lines(path, "SCROLL_RESUME_" + next_marker + "\n")
-    logs.wait(lambda t: log_state(t)["pending"], "second append buffered")
+    logs.wait(lambda t: t.pending, "second append buffered")
     logs.scroll("logs-content", -100)
     tree = ready(logs, "SCROLL_RESUME_" + next_marker)
-    tree = logs.wait(lambda t: log_state(t)["following"] and end_visible(t), "scroll to bottom resumes latest")
+    tree = logs.paint(lambda t: t.following and end_visible(t), "scroll to bottom resumes latest")
     screenshot(logs, "logs-follow-latest.png")
 
 
@@ -261,57 +344,49 @@ def test_paused_logs_keep_position_when_bounded_tail_rolls(app_factory, isolated
     prefix = uuid.uuid4().hex
     append_lines(path, "".join(f"ORIGINAL_{prefix}_{i}\n" for i in range(2100)))
     tree = ready(logs, f"ORIGINAL_{prefix}_2099")
-    logs.wait(end_visible, "bounded initial tail followed")
+    logs.paint(end_visible, "bounded initial tail followed")
     tree = scroll_up_and_pause(logs, 30)
-    original = find(tree, "logs-content")["text"]
+    original = tree.data.body
     original_anchor = anchor(tree)
-    completed = log_state(tree)["completed_reads"]
+    assert not tree.pending
     append_lines(path, "".join(f"ROLLED_{prefix}_{i}\n" for i in range(2200)))
-    tree = logs.wait(lambda t: log_state(t)["pending"] and log_state(t)["completed_reads"] > completed, "rolled tail buffered")
-    assert find(tree, "logs-content")["text"] == original
+    tree = logs.paint(lambda t: t.pending, "rolled tail buffered")
+    assert tree.data.body == original
     assert_same_anchor(tree, original_anchor)
     logs.click("logs-follow")
     tree = ready(logs, f"ROLLED_{prefix}_2199")
-    tree = logs.wait(end_visible, "latest rolled tail followed")
-    assert "ORIGINAL_" + prefix not in find(tree, "logs-content")["text"]
-    assert len(find(tree, "logs-content")["text"].splitlines()) <= 2000
+    tree = logs.paint(end_visible, "latest rolled tail followed")
+    assert "ORIGINAL_" + prefix not in tree.data.body
+    assert len(tree.data.body.splitlines()) <= 2000
 
 
 @pytest.mark.p1
-def test_auto_refresh_failure_retains_content_and_recovers(app_factory, isolated_git, monkeypatch):
-    gate = isolated_git / "auto-error-gate"
-    monkeypatch.setenv("GIT_MASTER_TEST_LOGS_GATE", str(gate))
+def test_auto_refresh_failure_retains_content_and_recovers(app_factory, isolated_git):
     app, _ = setup(app_factory, isolated_git)
     logs = open_logs(app)
     tree = ready(logs, "Application started")
     path = log_path(app, tree)
-    original = find(tree, "logs-content")["text"]
-    gate.mkdir()
+    original = tree.data.body
+    path.unlink()
+    path.mkdir()
     try:
-        wait_for(lambda: (gate / "entered").exists(), description="automatic log read held")
-        path.unlink()
-        path.mkdir()
-    finally:
-        (gate / "release").touch()
-    try:
-        tree = logs.wait(lambda t: log_state(t)["refresh_error"] is not None, "automatic read error surfaced")
-        assert find(tree, "logs-content")["text"] == original
-        assert "Cannot read" in text(find(tree, "logs-refresh-error"))
-        assert 0 < find(tree, "logs-refresh-error")["bounds"]["height"] <= 24
+        tree = logs.paint(lambda t: t.refresh_error is not None, "automatic read error surfaced",
+                          keys=("logs-status",))
+        assert tree.data.body == original
+        assert "Cannot read" in tree.data.status
+        assert 0 < tree.window.controls["logs-status"]["height"] <= 24 * tree.scale
     finally:
         path.rmdir()
     marker = "AUTO_RECOVERED_" + uuid.uuid4().hex
     path.write_text(marker + "\n", encoding="utf-8")
     tree = ready(logs, marker)
-    assert log_state(tree)["refresh_error"] is None
-    assert log_state(tree)["following"]
+    assert tree.refresh_error is None
+    assert tree.following
 
 
 @pytest.mark.p1
-@pytest.mark.parametrize("manual", [False, True], ids=["automatic", "manual"])
-def test_paused_read_errors_preserve_content_and_viewport(app_factory, isolated_git, monkeypatch, manual):
-    gate = isolated_git / "paused-error-gate"
-    monkeypatch.setenv("GIT_MASTER_TEST_LOGS_GATE", str(gate))
+@pytest.mark.parametrize("mode", ["automatic", "manual", "late-status", "late-tree"])
+def test_paused_read_errors_preserve_content_and_viewport(app_factory, isolated_git, mode):
     app, _ = setup(app_factory, isolated_git)
     logs = open_logs(app)
     tree = ready(logs, "Application started")
@@ -319,142 +394,189 @@ def test_paused_read_errors_preserve_content_and_viewport(app_factory, isolated_
     marker = "PAUSED_ERROR_" + uuid.uuid4().hex
     append_lines(path, "".join(f"paused error entry {i}\n" for i in range(200)) + marker + "\n")
     ready(logs, marker)
-    logs.wait(end_visible, "ready to pause before read error")
+    logs.paint(end_visible, "ready to pause before read error")
     tree = scroll_up_and_pause(logs, 20)
-    original = find(tree, "logs-content")["text"]
+    original = tree.data.body
     original_anchor = anchor(tree)
     backup = path.with_suffix(".saved")
-    gate.mkdir()
+    probe = logs.probe
     try:
-        wait_for(lambda: (gate / "entered").exists(), description="paused automatic read held")
         path.rename(backup)
         path.mkdir()
-        if manual:
+        tree = logs.paint(lambda t: t.refresh_error and
+                         t.refresh.startswith("自动读取 "), "automatic read failed", keys=("logs-status",))
+        if mode != "automatic":
+            baseline = probe.fresh_auto(error=True)
             logs.click("logs-refresh")
-        completed = log_state(logs.tree())["completed_reads"]
-        (gate / "release").touch()
-        tree = logs.wait(lambda t: log_state(t)["completed_reads"] >= completed + (2 if manual else 1), "failed reads completed")
-        screenshot(logs, f"paused-{manual}-read-error.png")
-        assert find(tree, "logs-content")["text"] == original, "read errors must retain the paused snapshot"
+            if mode == "late-status":
+                # Deliberately miss the manual result, without another click.
+                probe.expect("自动读取", number=baseline + 2, newer_than=baseline + 1, error=True)
+                missed = f"missed refresh: expected {baseline + 1}, observed 自动读取 {baseline + 2}$"
+                with pytest.raises(AssertionError, match=missed):
+                    probe.expect("手动刷新", number=baseline + 1, newer_than=baseline, error=True)
+            else:
+                probe.expect("手动刷新", number=baseline + 1, newer_than=baseline, error=True)
+                if mode == "late-tree":
+                    probe.expect("自动读取", number=baseline + 2, newer_than=baseline + 1, error=True)
+            tree = completed_view(logs, baseline + (1 if mode == "manual" else 2), keys=("logs-status",))
+            assert tree.refresh_error
+            assert log_path(app, tree) == path
+        screenshot(logs, f"paused-{mode}-read-error.png")
+        assert tree.data.body == original, "read errors must retain the paused snapshot"
         assert_same_anchor(tree, original_anchor)
-        assert not log_state(tree)["following"]
-        assert find(tree, "logs-refresh-error")["bounds"]["height"] <= 24
+        assert not tree.following
+        assert tree.window.controls["logs-status"]["height"] <= 24 * tree.scale
     finally:
-        (gate / "release").touch()
         if path.is_dir():
             path.rmdir()
         if backup.exists():
             backup.rename(path)
     resumed = "RECOVER_PAUSED_" + uuid.uuid4().hex
     append_lines(path, resumed + "\n")
-    tree = logs.wait(lambda t: log_state(t)["refresh_error"] is None and log_state(t)["pending"], "failed paused read recovers into buffer")
-    assert find(tree, "logs-content")["text"] == original
+    tree = logs.paint(lambda t: t.completed and t.refresh_error is None
+                     and t.pending, "failed paused read recovers into buffer")
+    assert not tree.following
+    assert log_path(app, tree) == path
+    assert tree.data.body == original
     assert_same_anchor(tree, original_anchor)
     logs.click("logs-follow")
-    ready(logs, resumed)
-    logs.wait(end_visible, "recovered pending logs followed")
+    tree = ready(logs, resumed)
+    assert tree.data.body == original + "\n" + resumed
+    assert log_path(app, tree) == path
+    assert tree.following and not tree.pending
+    assert not tree.refresh_error
+    logs.paint(end_visible, "recovered pending logs followed")
 
 
-@pytest.fixture
-def result_gate(isolated_git, monkeypatch):
-    folder = isolated_git / "log-results"
-    monkeypatch.setenv("GIT_MASTER_TEST_LOGS_RESULT_GATE", str(folder))
-    class Gate:
-        def arm(self, *tickets):
-            folder.mkdir()
-            for ticket in tickets:
-                (folder / f"{ticket}.hold").touch()
-            (folder / "armed").touch()
-        def entered(self, ticket):
-            wait_for(lambda: (folder / f"{ticket}.entered").exists(), description=f"snapshot {ticket} captured")
-        def release(self, ticket):
-            (folder / f"{ticket}.release").touch()
-        def finished(self, ticket):
-            wait_for(lambda: (folder / f"{ticket}.completed").exists(), description=f"snapshot {ticket} worker finished")
-        def started(self, ticket):
-            return (folder / f"{ticket}.entered").exists()
-    gate = Gate()
-    yield gate
-    if folder.exists():
-        for hold in folder.glob("*.hold"):
-            (folder / (hold.stem + ".release")).touch()
+def completed_view(logs, minimum, *, paint=True, keys=()):
+    observe = logs.paint if paint else logs.wait
+    tree = observe(lambda t: t.completed, "stable completed log view", keys=keys)
+    assert revision(tree.refresh)[1] >= minimum, "stale full log view"
+    return tree
+
+
+def redirected_logs(app_factory, isolated_git):
+    # Separate directory entries let an old open remain blocked on its own file
+    # while a new window or queued request opens the replacement independently.
+    root = isolated_git / "workspace"
+    make_repo(root / "project")
+    link = isolated_git / "active-logs"
+
+    def attach(directory):
+        directory.mkdir(parents=True, exist_ok=True)
+        if sys.platform == "win32":
+            import _winapi
+            _winapi.CreateJunction(str(directory), str(link))
+        else:
+            link.symlink_to(directory, target_is_directory=True)
+
+    app = app_factory(root, state_link=(link, attach))
+    logs = open_logs(app)
+    tree = ready(logs, "Application started")
+    old = log_path(app, tree)
+    replacement = old.parents[2].parent / "new" / "GitMaster" / "logs" / old.name
+    replacement.parent.mkdir(parents=True)
+
+    def switch(destination=replacement):
+        link.rename(isolated_git / ("previous-logs-" + uuid.uuid4().hex))
+        attach(destination.parents[2])
+
+    return app, logs, old, replacement, switch
 
 
 @pytest.mark.p1
-def test_closed_window_snapshot_arrives_after_reopened_window_is_ready(app_factory, isolated_git, result_gate):
-    app, _ = setup(app_factory, isolated_git)
-    old_logs = open_logs(app)
-    tree = ready(old_logs, "Application started")
-    old_generation = tree["state"]["window_generation"]
-    path = log_path(app, tree)
+def test_closing_during_blocked_open_keeps_reopened_window_stable(app_factory, isolated_git):
+    from file_lease import hold_open
+    app, old_logs, path, replacement, switch = redirected_logs(app_factory, isolated_git)
     old_marker = "CLOSED_WINDOW_" + uuid.uuid4().hex
     path.write_text(old_marker + "\n", encoding="utf-8")
     ready(old_logs, old_marker)
-    result_gate.arm(1)
-    result_gate.entered(1)  # Snapshot contains old_marker before the window closes.
-    old_logs.click("logs-close")
-    closed(app)
-    new_marker = "REOPENED_WINDOW_" + uuid.uuid4().hex
-    path.write_text(new_marker + "\n", encoding="utf-8")
-    logs = open_logs(app)
-    tree = ready(logs, new_marker)  # New window is loaded while old result is held.
-    generation = tree["state"]["window_generation"]
-    assert generation > old_generation
-    logs.window_geometry()  # Native window count must also be exactly one.
-    logs.click("logs-follow")
-    tree = logs.wait(lambda t: not log_state(t)["following"], "new window explicitly paused")
-    completed = log_state(tree)["completed_reads"]
-    result_gate.release(1)
-    result_gate.finished(1)
-    def unchanged_after_old_completion(t):
-        assert t["state"]["window_generation"] == generation
-        assert not log_state(t)["following"]
-        content = find(t, "logs-content")["text"]
+    old_window = old_logs.window
+    with hold_open(path) as entered:
+        entered()
+        old_logs.click("logs-close")
+        closed(app)
+        new_marker = "REOPENED_WINDOW_" + uuid.uuid4().hex
+        replacement.write_text(new_marker + "\n", encoding="utf-8")
+        switch()
+        logs = open_logs(app)
+        ready(logs, new_marker)
+        logs.window_geometry()
+        assert logs.window != old_window
+        logs.click("logs-follow")
+        tree = logs.paint(lambda t: not t.following, "new window explicitly paused")
+        position = anchor(tree)
+        baseline = tree.refresh
+    reads = set()
+
+    def unchanged(t):
+        assert not t.following
+        content = t.data.body
         assert new_marker in content and old_marker not in content
-        return log_state(t)["completed_reads"] >= completed + 2
-    logs.wait(unchanged_after_old_completion, "new window remains unchanged through later polls")
-    screenshot(logs, "reopened-window-after-old-result.png")
+        assert_same_anchor(t, position)
+        stamp = t.refresh
+        if stamp.startswith("自动读取 ") and stamp != baseline:
+            reads.add(stamp)
+        return len(reads) >= 2
+
+    logs.paint(unchanged, "new window remains unchanged through two subsequent reads")
+    current_window = logs.window
+    logs.window_geometry()
+    assert logs.window == current_window
+    screenshot(logs, "reopened-window-after-release.png")
 
 
 @pytest.mark.p1
-def test_queued_manual_refresh_is_serial_and_inflight_result_obeys_pause(app_factory, isolated_git, result_gate):
-    app, _ = setup(app_factory, isolated_git)
-    logs = open_logs(app)
-    tree = ready(logs, "Application started")
-    path = log_path(app, tree)
+def test_queued_manual_refresh_is_serial_and_inflight_result_obeys_pause(app_factory, isolated_git):
+    from file_lease import hold_open
+    app, logs, path, replacement, switch = redirected_logs(app_factory, isolated_git)
+    probe = logs.probe
+    baseline = probe.fresh_auto(error=False)
     first = "CAPTURED_" + uuid.uuid4().hex
     second = "QUEUED_" + uuid.uuid4().hex
     path.write_text("".join(f"inflight entry {i}\n" for i in range(200)) + first + "\n", encoding="utf-8")
-    result_gate.arm(1, 2)
-    result_gate.entered(1)
-    tree = logs.wait(lambda t: log_state(t)["active_read"] is not None, "first inflight read painted")
-    baseline = log_state(tree)["completed_reads"]
-    ticks = log_state(tree)["poll_ticks"]
-    active = log_state(tree)["active_read"]
-    assert log_state(tree)["active_read_manual"] is False
-    for _ in range(3):
-        logs.click("logs-refresh")
-    tree = logs.wait(lambda t: log_state(t)["poll_ticks"] >= ticks + 2, "timer ticks while first read is held")
-    assert log_state(tree)["active_read"] == active
-    assert log_state(tree)["completed_reads"] == baseline
-    assert log_state(tree)["manual_queued"]
-    assert not result_gate.started(2), "manual or automatic reads must not overlap"
-    path.write_text("".join(f"queued entry {i}\n" for i in range(200)) + second + "\n", encoding="utf-8")
-    result_gate.release(1)
-    result_gate.entered(2)
-    tree = ready(logs, first)
-    tree = logs.wait(lambda t: log_state(t)["completed_reads"] == baseline + 1 and
-        log_state(t)["active_read"] != active and not log_state(t)["manual_queued"], "one queued refresh starts after first result")
-    assert log_state(tree)["active_read_manual"] is True, "a later automatic poll cannot stand in for queued manual refresh"
-    assert not result_gate.started(3)
-    logs.wait(end_visible, "first result followed before pausing inflight refresh")
-    tree = scroll_up_and_pause(logs, 20)
-    original_anchor = anchor(tree)
-    result_gate.release(2)
-    tree = logs.wait(lambda t: log_state(t)["completed_reads"] >= baseline + 2 and log_state(t)["pending"], "inflight queued result buffered using current follow state")
-    assert find(tree, "logs-content")["text"].endswith(first)
-    assert second not in find(tree, "logs-content")["text"]
+    replacement.write_text("".join(f"queued entry {i}\n" for i in range(200)) + second + "\n", encoding="utf-8")
+    expected_first = path.read_text(encoding="utf8").rstrip("\n")
+    expected_second = replacement.read_text(encoding="utf8").rstrip("\n")
+    with ExitStack() as stack:
+        with hold_open(path) as entered:
+            entered()
+            logs.wait(lambda t: t.refresh == "正在自动读取", "automatic read held")
+            switch()
+            next_open = stack.enter_context(hold_open(replacement))
+            for _ in range(3):
+                logs.click("logs-refresh")
+            logs.wait(lambda t: t.refresh == "手动刷新已排队", "manual refresh queued")
+            assert not next_open.requested(2.2), "overlapping read while first file is held"
+        next_open()
+        tree = ready(logs, first)
+        assert tree.refresh == "正在手动刷新"
+        logs.paint(end_visible, "first result followed before pausing inflight refresh")
+        # The next path is distinct so a third open cannot hide behind
+        # the already-broken lease on the queued manual read.
+        third = replacement.parents[3] / "third" / "GitMaster" / "logs" / path.name
+        third.parent.mkdir(parents=True)
+        third.write_text("unexpected third read", encoding="utf-8")
+        with hold_open(third) as overlap:
+            switch(third)
+            tree = scroll_up_and_pause(logs, 20)
+            original_anchor = anchor(tree)
+            # The lease spans the entire wheel and settling interval.
+            assert not overlap.requested(0), "third read overlapped queued manual refresh"
+            assert tree.refresh == "正在手动刷新"
+            switch()
+        probe.record("release")
+    # The blocked automatic read consumed B+1 before the single queued read.
+    probe.expect("手动刷新", number=baseline + 2, newer_than=baseline, error=False, pending=True)
+    tree = completed_view(logs, baseline + 2)
+    assert tree.pending and not tree.following
+    assert not tree.refresh_error
+    assert tree.data.body == expected_first
+    assert tree.data.body.endswith(first)
+    assert second not in tree.data.body
     assert_same_anchor(tree, original_anchor)
     logs.click("logs-follow")
-    ready(logs, second)
-    logs.wait(end_visible, "queued result followed after explicit resume")
+    tree = ready(logs, second)
+    assert tree.following and not tree.pending and not tree.refresh_error
+    assert tree.data.body == expected_second
+    logs.paint(end_visible, "queued result followed after explicit resume")

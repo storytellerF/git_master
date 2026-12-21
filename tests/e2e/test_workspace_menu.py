@@ -1,6 +1,7 @@
 """Workspace menu actions survive a normal mouse press/release interval."""
 import pytest
 import sys
+from log_view import log_root
 from driver import find, git, make_repo, text, wait_for
 from test_workspace_dialog import active_folder_dialog
 
@@ -16,10 +17,10 @@ def test_reopen_current_workspace_refreshes_selected_repository(app_factory, iso
     app.click("workspace-menu", await_operation=False)
     app.click("recent-workspace-0", await_operation=False)
     tree = app.wait(
-        lambda t: app.idle(t) and "Branch: external-branch" in text(find(t, "info-content")),
+        lambda t: app.idle(t) and "当前分支 external-branch" in text(find(t, "info-content")),
         "reopened workspace detail refresh",
     )
-    assert "Branch: external-branch" in text(find(tree, "repo-0"))
+    assert "· external-branch ·" in text(find(tree, "repo-0"))
 
 
 @pytest.mark.p1
@@ -32,11 +33,14 @@ def test_workspace_menu_action_survives_mouse_press(app_factory, isolated_git, a
     app = app_factory(root)
     app.click("workspace-menu")
     position = app.point(action)
-    before = app.tree()["state"]["view_revision"]
+    bounds = app.node(action)["bounds"]
+    region = tuple(bounds[k] for k in ("x", "y", "width", "height"))
+    before = pyautogui.screenshot(region=region).tobytes()
     pyautogui.mouseDown(*position)
     try:
         # Let GPUI publish a fresh frame while the mouse is held, as during a human click.
-        app.wait(lambda t: t["state"]["view_revision"] > before, "frame during held menu press")
+        wait_for(lambda: pyautogui.screenshot(region=region).tobytes() != before,
+                 description="painted menu feedback while held")
         assert (app.node(action) or {}).get("bounds"), "menu dismissed before click release"
     finally:
         pyautogui.mouseUp()
@@ -44,7 +48,7 @@ def test_workspace_menu_action_survives_mouse_press(app_factory, isolated_git, a
         wait_for(lambda: active_folder_dialog(app), description="native directory picker opened")
         pyautogui.press("esc")
     else:
-        app.wait(lambda _: find(app.rpc("get_logs_view_tree") or {}, "logs-root"), "logs window opened")
+        wait_for(lambda: log_root(app.proc.pid), description="logs window opened")
 
 
 @pytest.mark.p1

@@ -15,6 +15,9 @@ impl GitMasterApp {
         let button = super::button_style::primary(
             div()
                 .id(ElementId::Name(id.clone().into()))
+                .accessibility_id(id.clone())
+                .role(Role::Button)
+                .aria_label("初始化子模块")
                 .flex_shrink_0()
                 .px(px(8.0))
                 .py(px(4.0))
@@ -38,7 +41,7 @@ impl GitMasterApp {
             }
             cx.stop_propagation();
         }));
-        self.track(&id, button)
+        button.into_any_element()
     }
 
     pub(super) fn render_canvas_footer(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -78,29 +81,34 @@ impl GitMasterApp {
                         format!("{:.0}%", zoom * 100.0)
                     }))
                     .children(controls.into_iter().map(|(id, label)| {
-                        self.track(
-                            id,
-                            div()
-                                .id(id)
-                                .px(px(14.0))
-                                .py(px(6.0))
-                                .rounded(px(3.0))
-                                .border_1()
-                                .border_color(rgb(theme::palette().border))
-                                .bg(rgb(theme::palette().bg_elevated))
-                                .text_size(px(16.0))
-                                .focusable()
-                                .tab_stop(true)
-                                .keyboard_focus(|s| s.border_color(rgb(theme::palette().accent)))
-                                .hover(|s| s.bg(rgb(theme::palette().bg_overlay)))
-                                .active(|s| s.opacity(0.65))
-                                .cursor_pointer()
-                                .child(label)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.canvas_control(id, window);
-                                    cx.notify();
-                                })),
-                        )
+                        div()
+                            .id(id)
+                            .accessibility_id(id)
+                            .role(Role::Button)
+                            .aria_label(match id {
+                                "canvas-zoom-in" => "放大",
+                                "canvas-zoom-out" => "缩小",
+                                _ => label,
+                            })
+                            .px(px(14.0))
+                            .py(px(6.0))
+                            .rounded(px(3.0))
+                            .border_1()
+                            .border_color(rgb(theme::palette().border))
+                            .bg(rgb(theme::palette().bg_elevated))
+                            .text_size(px(16.0))
+                            .focusable()
+                            .tab_stop(true)
+                            .keyboard_focus(|s| s.border_color(rgb(theme::palette().accent)))
+                            .hover(|s| s.bg(rgb(theme::palette().bg_overlay)))
+                            .active(|s| s.opacity(0.65))
+                            .cursor_pointer()
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.canvas_control(id, window);
+                                cx.notify();
+                            }))
+                            .into_any_element()
                     })),
             )
             .child(

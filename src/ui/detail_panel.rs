@@ -1,4 +1,5 @@
 use super::focus_visibility::KeyboardFocusStyle;
+use super::popup::WorkspaceOrigin;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
@@ -32,42 +33,44 @@ impl GitMasterApp {
                             .flex()
                             .gap(px(16.0))
                             .child(
-                                self.track(
-                                    "zero-clear-search",
-                                    div()
-                                        .id("zero-clear-search")
-                                        .p(px(10.0))
-                                        .border_1()
-                                        .border_color(rgb(theme::palette().border))
-                                        .focusable()
-                                        .tab_stop(true)
-                                        .cursor_pointer()
-                                        .child("清空搜索")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if let Some(input) = &this.repo_search {
-                                                input.update(cx, |input, cx| input.clear(cx));
-                                            }
-                                            cx.notify();
-                                        })),
-                                ),
+                                div()
+                                    .id("zero-clear-search")
+                                    .accessibility_id("zero-clear-search")
+                                    .role(Role::Button)
+                                    .aria_label("清空搜索")
+                                    .p(px(10.0))
+                                    .border_1()
+                                    .border_color(rgb(theme::palette().border))
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .cursor_pointer()
+                                    .child("清空搜索")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(input) = &this.repo_search {
+                                            input.update(cx, |input, cx| input.clear(cx));
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .into_any_element(),
                             )
                             .child(
-                                self.track(
-                                    "zero-reset-filter",
-                                    div()
-                                        .id("zero-reset-filter")
-                                        .p(px(10.0))
-                                        .border_1()
-                                        .border_color(rgb(theme::palette().border))
-                                        .focusable()
-                                        .tab_stop(true)
-                                        .cursor_pointer()
-                                        .child("重置筛选")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.repo_filter = Default::default();
-                                            cx.notify();
-                                        })),
-                                ),
+                                div()
+                                    .id("zero-reset-filter")
+                                    .accessibility_id("zero-reset-filter")
+                                    .role(Role::Button)
+                                    .aria_label("重置筛选")
+                                    .p(px(10.0))
+                                    .border_1()
+                                    .border_color(rgb(theme::palette().border))
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .cursor_pointer()
+                                    .child("重置筛选")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.repo_filter = Default::default();
+                                        cx.notify();
+                                    }))
+                                    .into_any_element(),
                             ),
                     )
                     .into_any_element(),
@@ -111,22 +114,27 @@ impl GitMasterApp {
                     .flex()
                     .gap(px(16.0))
                     .child(
-                        self.track(
-                            "detail-retry",
-                            div()
-                                .id("detail-retry")
-                                .p(px(10.0))
-                                .map(|button| super::button_style::primary(button, true))
-                                .child("重新读取")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.reload_current_detail(cx);
-                                    cx.notify();
-                                })),
-                        ),
+                        div()
+                            .id("detail-retry")
+                            .accessibility_id("detail-retry")
+                            .role(Role::Button)
+                            .aria_label("重试")
+                            .p(px(10.0))
+                            .map(|button| super::button_style::primary(button, true))
+                            .child("重新读取")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.reload_current_detail(cx);
+                                cx.notify();
+                            }))
+                            .into_any_element(),
                     )
                     .child(
                         div()
                             .id("detail-change-workspace")
+                            .track_focus(&self.workspace_triggers[&WorkspaceOrigin::Failure])
+                            .accessibility_id("detail-change-workspace")
+                            .role(Role::Button)
+                            .aria_label("切换工作区")
                             .p(px(10.0))
                             .border_1()
                             .border_color(rgb(theme::palette().border))
@@ -138,8 +146,8 @@ impl GitMasterApp {
                             .active(|s| s.bg(rgb(theme::palette().bg_overlay)))
                             .cursor_pointer()
                             .child("更换工作区")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.workspace_menu_open = true;
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_workspace_menu(WorkspaceOrigin::Failure, window, cx);
                                 cx.notify();
                             })),
                     ),
@@ -166,27 +174,68 @@ impl GitMasterApp {
         if self.scanning {
             return super::state_views::loading("正在扫描仓库…", "已有仓库列表刷新时保留原内容。");
         }
-        let (title, description) = if self.parent_dir.is_none() {
-            ("工作区未打开".to_owned(), "选择包含 Git 仓库的父目录。")
-        } else if self.repos.is_empty() {
-            (
-                format!("{} · 0 个仓库", self.parent_dir.as_ref().unwrap().display()),
-                "当前目录的直接子目录中未发现 Git 仓库。不递归扫描更深目录。",
-            )
-        } else {
-            ("选择一个仓库".to_owned(), "从左侧查看变更与历史。")
-        };
-        let mut panel = super::state_views::message("folder", &title, description);
-        if self.parent_dir.is_none() || self.repos.is_empty() {
-            panel = panel.child(
-                div()
+        let mut panel = match self.parent_dir.as_ref() {
+            None => {
+                super::state_views::message("folder", "工作区未打开", "选择包含 Git 仓库的父目录。")
+            }
+            Some(path) if self.repos.is_empty() => {
+                let path = path.display().to_string();
+                let title = div()
+                    .text_size(px(23.0))
+                    .font_weight(FontWeight::SEMIBOLD)
                     .flex()
-                    .gap(px(16.0))
+                    .w_full()
+                    .justify_center()
+                    .items_center()
+                    .gap(px(8.0))
                     .child(
-                        self.track(
-                            "empty-workspace-menu",
+                        div()
+                            .debug_selector(|| "empty-path".into())
+                            .id("empty-path")
+                            .accessibility_id("empty-path")
+                            .role(Role::Label)
+                            // AccessKit consumers derive Label's accessible name from its value.
+                            .aria_value(path.clone())
+                            .aria_label(path.clone())
+                            .min_w_0()
+                            .text_ellipsis()
+                            .child(path),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "empty-count".into())
+                            .id("empty-count")
+                            .accessibility_id("empty-count")
+                            .role(Role::Heading)
+                            .aria_label("0 个仓库")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .child("· 0 个仓库"),
+                    );
+                super::state_views::message_with_title(
+                    "folder",
+                    title,
+                    "当前目录的直接子目录中未发现 Git 仓库。不递归扫描更深目录。",
+                )
+                .min_w_0()
+            }
+            Some(_) => {
+                super::state_views::message("folder", "选择一个仓库", "从左侧查看变更与历史。")
+            }
+        };
+        if self.parent_dir.is_none() || self.repos.is_empty() {
+            panel =
+                panel.child(
+                    div()
+                        .flex()
+                        .gap(px(16.0))
+                        .child(
                             div()
                                 .id("empty-workspace-menu")
+                                .track_focus(&self.workspace_triggers[&WorkspaceOrigin::Empty])
+                                .accessibility_id("empty-workspace-menu")
+                                .role(Role::Button)
+                                .aria_label("工作区菜单")
                                 .px(px(22.0))
                                 .py(px(10.0))
                                 .rounded(px(4.0))
@@ -196,17 +245,18 @@ impl GitMasterApp {
                                 } else {
                                     "更换目录"
                                 })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.workspace_menu_open = true;
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_workspace_menu(WorkspaceOrigin::Empty, window, cx);
                                     cx.notify();
-                                })),
-                        ),
-                    )
-                    .children(self.parent_dir.clone().map(|path| {
-                        self.track(
-                            "empty-rescan",
+                                }))
+                                .into_any_element(),
+                        )
+                        .children(self.parent_dir.clone().map(|path| {
                             div()
                                 .id("empty-rescan")
+                                .accessibility_id("empty-rescan")
+                                .role(Role::Button)
+                                .aria_label("重新扫描")
                                 .px(px(22.0))
                                 .py(px(10.0))
                                 .border_1()
@@ -222,10 +272,10 @@ impl GitMasterApp {
                                 .child("重新扫描")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.start_scan(path.clone(), cx)
-                                })),
-                        )
-                    })),
-            );
+                                }))
+                                .into_any_element()
+                        })),
+                );
             if self.parent_dir.is_none()
                 && let Some(path) = self.recent_workspaces.first()
             {
@@ -267,6 +317,10 @@ impl GitMasterApp {
             .children(tabs.into_iter().map(|(tab, id, label)| {
                 let element = div()
                     .id(id)
+                    .role(Role::Tab)
+                    .aria_label(label)
+                    .aria_selected(self.active_tab == tab)
+                    .accessibility_id(id)
                     .px(px(16.0))
                     .py(px(11.0))
                     .focusable()
@@ -299,7 +353,7 @@ impl GitMasterApp {
                         }
                         cx.notify();
                     }));
-                self.track(id, element)
+                element.into_any_element()
             }))
             .into_any_element()
     }
@@ -320,6 +374,9 @@ impl GitMasterApp {
         );
         let button = div()
             .id("init-submodule-btn")
+            .accessibility_id("init-submodule-btn")
+            .role(Role::Button)
+            .aria_label("初始化子模块")
             .px(px(12.0))
             .py(px(6.0))
             .rounded(px(3.0))
@@ -338,6 +395,9 @@ impl GitMasterApp {
 
         div()
             .id("submodule-info-content")
+            .role(Role::Group)
+            .aria_label("未初始化")
+            .accessibility_id("submodule-info-content")
             .flex()
             .flex_col()
             .flex_1()
@@ -411,34 +471,33 @@ impl GitMasterApp {
                     .gap(px(12.0))
                     .border_t_1()
                     .border_color(rgb(theme::palette().border))
-                    .child(self.track("init-submodule-btn", button))
+                    .child(button.into_any_element())
                     .child(
-                        self.track(
-                            "submodule-copy-source",
-                            div()
-                                .id("submodule-copy-source")
-                                .p(px(10.0))
-                                .focusable()
-                                .tab_stop(true)
-                                .keyboard_focus(|s| {
-                                    s.border_1().border_color(rgb(theme::palette().accent))
-                                })
-                                .active(|s| s.bg(rgb(theme::palette().bg_overlay)))
-                                .cursor_pointer()
-                                .child("复制地址")
-                                .on_click({
-                                    let source = detail
-                                        .url
-                                        .as_ref()
-                                        .map(|s| crate::operation_log::redact(s))
-                                        .unwrap_or_default();
-                                    move |_, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            source.clone(),
-                                        ))
-                                    }
-                                }),
-                        ),
+                        div()
+                            .id("submodule-copy-source")
+                            .accessibility_id("submodule-copy-source")
+                            .role(Role::Button)
+                            .aria_label("复制源地址")
+                            .p(px(10.0))
+                            .focusable()
+                            .tab_stop(true)
+                            .keyboard_focus(|s| {
+                                s.border_1().border_color(rgb(theme::palette().accent))
+                            })
+                            .active(|s| s.bg(rgb(theme::palette().bg_overlay)))
+                            .cursor_pointer()
+                            .child("复制地址")
+                            .on_click({
+                                let source = detail
+                                    .url
+                                    .as_ref()
+                                    .map(|s| crate::operation_log::redact(s))
+                                    .unwrap_or_default();
+                                move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(source.clone()))
+                                }
+                            })
+                            .into_any_element(),
                     ),
             )
             .into_any_element()

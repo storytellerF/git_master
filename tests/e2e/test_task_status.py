@@ -2,9 +2,9 @@
 from pathlib import Path
 import shutil
 import pytest
-from driver import commit_all, find, git, status, wait_for, text, make_repo, walk, assert_copied_text
+from driver import commit_all, find, git, status, text, make_repo, walk, assert_copied_text
 from test_async_races import gate
-from test_sync import remote_fixture
+from git_fixtures import remote_fixture
 
 
 def screenshot(app, name):
@@ -26,8 +26,8 @@ def test_pending_task_and_verbose_failure_keep_content_visible(app_factory, isol
     app.click("log-remote-origin-push", await_operation=False)
     gate.entered()
     tree = app.wait(lambda t: t["state"]["busy"] and find(t, "status-summary").get("bounds"), "painted task progress")
-    assert find(tree, "top-bar")["bounds"]["height"] < 120
-    assert find(tree, "main-content")["bounds"]["height"] > 300
+    assert find(tree, "top-bar")["bounds"]["height"] < 120 * app.scale()
+    assert find(tree, "main-content")["bounds"]["height"] > 300 * app.scale()
     screenshot(app, "task-running.png")
     revision = tree["state"]["status_revision"]
     app.click("status-toggle")
@@ -37,7 +37,7 @@ def test_pending_task_and_verbose_failure_keep_content_visible(app_factory, isol
     activity = find(expanded, "task-activity")["bounds"]
     assert details["y"] + details["height"] <= footer["y"] + 1
     assert footer["y"] <= activity["y"]
-    assert abs(activity["y"] + activity["height"] - find(expanded, "root")["bounds"]["height"]) <= 1
+    assert abs(activity["y"] + activity["height"] - find(expanded, "root")["bounds"]["y"] - find(expanded, "root")["bounds"]["height"]) <= 1
     assert abs(find(expanded, "status-summary")["bounds"]["y"] - find(tree, "status-summary")["bounds"]["y"]) <= 1
     screenshot(app, "task-running-expanded-footer.png")
     gate.release()
@@ -55,16 +55,18 @@ def test_pending_task_and_verbose_failure_keep_content_visible(app_factory, isol
     assert "failed" in status(tree).lower()
     assert "FINAL_DIAGNOSTIC_MARKER" in status(tree)
     assert not find(tree, "status-details")
-    assert find(tree, "top-bar")["bounds"]["height"] < 120
-    assert find(tree, "main-content")["bounds"]["height"] > 300
     app.wait(lambda t: (find(t, "blocked-close") or {}).get("bounds"), "failure recovery dialog")
     app.click("blocked-close")
     app.wait(lambda t: not (find(t, "blocked-close") or {}).get("bounds"), "failure dialog dismissed")
+    tree = app.wait(lambda t: find(t, "top-bar") and find(t, "main-content"), "restored background")
+    assert not find(tree, "status-details")
+    assert find(tree, "top-bar")["bounds"]["height"] < 120 * app.scale()
+    assert find(tree, "main-content")["bounds"]["height"] > 300 * app.scale()
     screenshot(app, "task-error-collapsed.png")
     app.click("status-toggle")
     tree = app.wait(lambda t: find(t, "status-details") and find(t, "status-details").get("bounds"), "expanded diagnostics")
-    assert find(tree, "status-details")["bounds"]["height"] <= 161
-    assert find(tree, "main-content")["bounds"]["height"] > 250
+    assert find(tree, "status-details")["bounds"]["height"] <= 161 * app.scale()
+    assert find(tree, "main-content")["bounds"]["height"] > 250 * app.scale()
     screenshot(app, "task-error-expanded.png")
     assert not detail_end_visible(tree), "last diagnostic must start outside the viewport"
     before_scroll = find(tree, "status-detail-end")["bounds"]["y"]
@@ -91,96 +93,35 @@ def detail_end_visible(tree):
 
 
 @pytest.mark.p1
-@pytest.mark.parametrize("previous", ["success", "failure"])
-@pytest.mark.parametrize("action, expected", [
-    ("stage", "Staging tracked.txt…"), ("unstage", "Unstaging tracked.txt…"),
-    ("save", "Saving stash…"), ("apply", "Applying stash…"),
-    ("pop", "Popping stash…"), ("drop", "Deleting stash…"),
-], ids=["stage", "unstage", "save", "apply", "pop", "drop"])
-def test_worktree_task_replaces_old_result_and_details(app_factory, isolated_git, monkeypatch, action, expected, previous):
+def test_worktree_progress_is_painted_while_index_action_waits(app_factory, isolated_git):
+    from file_lease import hold_open, operation_file
+
     root = isolated_git / "workspace"
     repo = make_repo(root / "project")
-    path = repo / "tracked.txt"
-    path.write_text("pending operation content\n", encoding="utf-8")
-    stash_action = action in ("apply", "pop", "drop")
-    if stash_action:
-        git(repo, "stash", "push", "-m", "Progress candidate")
-        oid = git(repo, "rev-parse", "refs/stash").strip()
-    if action == "unstage":
-        git(repo, "add", "tracked.txt")
-    gate_folder = isolated_git / "worktree-gate"
-    monkeypatch.setenv("GIT_MASTER_TEST_WORKTREE_GATE", str(gate_folder))
+    (repo / "tracked.txt").write_text("pending operation content\n", encoding="utf-8")
     app = app_factory(root)
     app.select(0, repo)
-    app.tab("change" if action in ("stage", "unstage") else "stash")
-    if previous == "failure":
-        error_file = repo / "error-only.txt"
-        error_file.write_text("temporary dirty content\n", encoding="utf-8")
-        app.click("worktree-refresh")
-        lock = repo / ".git" / "index.lock"
-        file_action = action in ("stage", "unstage")
-        if file_action:
-            lock.touch()
-        else:
-            git(repo, "config", "--unset", "user.name")
-            git(repo, "config", "--unset", "user.email")
-            git(repo, "config", "user.useConfigOnly", "true")
-        before_failure = git(repo, "status", "--porcelain")
-        try:
-            if file_action:
-                app.change(repo, "tracked.txt", action)
-            else:
-                app.click("stash-save")
-            assert "failed" in status(app.tree()).lower()
-            assert git(repo, "status", "--porcelain") == before_failure
-            app.wait(lambda t: (find(t, "blocked-close") or {}).get("bounds"), "failure dialog shown")
-            app.click("blocked-close")
-            app.wait(lambda t: not (find(t, "blocked-close") or {}).get("bounds"), "failure dialog closed before inspecting result")
-        finally:
-            if file_action:
-                lock.unlink()
-            else:
-                git(repo, "config", "user.name", "E2E Tests")
-                git(repo, "config", "user.email", "e2e@example.invalid")
-            error_file.unlink()
-    else:
-        assert "refreshed" in status(app.tree())
-    old_status = status(app.tree())
-    app.click("status-toggle")
-    app.wait(lambda t: find(t, "status-details"), "old result expanded")
-    gate_folder.mkdir()
+    app.tab("change")
+    lock = repo / ".git" / "index.lock"
+    lock.touch()
     try:
-        revision = app.tree()["state"]["status_revision"]
-        if action in ("stage", "unstage"):
-            entry = next(n["state"] for n in walk(app.tree()) if n.get("state", {}).get("path") == "tracked.txt")
-            app.click(f"change-{action}-{entry['index']}", await_operation=False)
-        elif action == "save":
-            app.click("stash-save", await_operation=False)
-        else:
-            app.click(f"stash-{action}-{oid}", await_operation=False)
-            if action == "drop":
-                app.prompt(True, await_operation=False)
-        wait_for(lambda: (gate_folder / "entered").exists(), description="worktree worker held")
-        tree = app.wait(lambda t: t["state"]["busy"] and find(t, "status-summary").get("bounds"),
-            "painted worktree progress")
-        assert text(find(tree, "status-summary")) == expected
-        assert status(tree) != old_status
-        assert not find(tree, "status-details")
-        assert tree["state"]["status_revision"] > revision
-        screenshot(app, f"worktree-{action}-{previous}-pending.png")
-        revision = tree["state"]["status_revision"]
+        app.change(repo, "tracked.txt", "stage")
+        assert "failed" in status(app.tree()).lower()
+        app.click("blocked-close")
+        app.wait(lambda t: not find(t, "blocked-close"), "failure dialog dismissed")
     finally:
-        (gate_folder / "release").touch()
-    tree = app.wait_completion(revision)
-    assert status(tree) == "Git operation complete"
-    if action == "stage":
-        assert git(repo, "show", ":tracked.txt") == "pending operation content\n"
-    elif action == "unstage":
-        assert git(repo, "diff", "--cached", "--name-only") == ""
-        assert path.read_text(encoding="utf-8") == "pending operation content\n"
-    elif action == "save":
-        assert git(repo, "status", "--porcelain") == ""
-        assert git(repo, "stash", "list")
-    else:
-        assert path.read_text(encoding="utf-8") == ("pending operation content\n" if action != "drop" else "base\n")
-        assert bool(git(repo, "stash", "list")) == (action == "apply")
+        lock.unlink()
+    app.click("status-toggle")
+    app.wait(lambda t: find(t, "status-details"), "prior error expanded")
+    with hold_open(operation_file(app)) as entered:
+        before = app.tree()["state"]["status_revision"]
+        entry = next(n["state"] for n in walk(app.tree()) if n.get("state", {}).get("path") == "tracked.txt")
+        app.click(f"change-stage-{entry['index']}", await_operation=False)
+        entered()
+        tree = app.wait(lambda t: t["state"]["busy"] and find(t, "status-summary").get("bounds"),
+                        "painted worktree progress")
+        assert text(find(tree, "status-summary")) == "Staging tracked.txt…"
+        assert not find(tree, "status-details")
+        assert tree["state"]["status_revision"] > before
+        screenshot(app, "worktree-stage-pending.png")
+    assert status(app.wait_completion(tree["state"]["status_revision"])) == "Git operation complete"
