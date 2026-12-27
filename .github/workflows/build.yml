@@ -2,11 +2,6 @@ name: Build packages
 
 on:
   workflow_call:
-    inputs:
-      use-cache:
-        description: Allow dependency caches for this build
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -42,8 +37,7 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - if: inputs.use-cache
-        uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           key: ${{ matrix.target }}

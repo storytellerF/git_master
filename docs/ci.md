@@ -16,7 +16,7 @@
 
 ## CI 缓存基线
 
-保持 push 和 pull-request 路径过滤一致。`main` 作业生产依赖缓存，PR 用完整桌面套件验证变更。`check` 与 `e2e` 作业 ID 属于默认 `Swatinem/rust-cache` 键的一部分，须保留，供 PR 恢复兼容的基准分支缓存。action 还隔离 runner 系统／架构、Rust 工具链和 Cargo 环境。仅 main 推送写缓存。检查成功后，主分支调用[共享构建](../.github/workflows/build.yml)生成下表中的归档并上传至 Actions。发布时从标签重新执行该构建，不重复检查，也不读写 Actions 缓存。
+保持 push 和 pull-request 路径过滤一致。`main` 作业生产依赖缓存，PR 用完整桌面套件验证变更。`check` 与 `e2e` 作业 ID 属于默认 `Swatinem/rust-cache` 键的一部分，须保留，供 PR 恢复兼容的基准分支缓存。action 还隔离 runner 系统／架构、Rust 工具链和 Cargo 环境。仅 main 推送写缓存。检查成功后，主分支调用[共享构建](../.github/workflows/build.yml)生成下表中的归档并上传至 Actions。发布时从标签重新执行该构建，只读恢复主分支依赖缓存，不重复检查。
 
 缓存命中复用依赖产物，不复用应用 crate 或测试结果；所有验证命令仍执行。稳定工具链更新与依赖变化可能导致未命中。一个 PR 创建的缓存不是另一个 PR 的基线；成功的基准分支运行才是生产者。
 
