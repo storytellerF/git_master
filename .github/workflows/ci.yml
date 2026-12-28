@@ -3,32 +3,8 @@ name: CI
 on:
   push:
     branches: [main]
-    paths:
-      - "src/**"
-      - "vendor/accesskit_atspi_common/**"
-      - "vendor/gpui_platform_linux/**"
-      - "tests/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - ".github/workflows/ci.yml"
-      - ".github/workflows/build.yml"
-      - ".github/workflows/release.yml"
-      - "pytest.ini"
-      - ".gitattributes"
   pull_request:
     branches: [main]
-    paths:
-      - "src/**"
-      - "vendor/accesskit_atspi_common/**"
-      - "vendor/gpui_platform_linux/**"
-      - "tests/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - ".github/workflows/ci.yml"
-      - ".github/workflows/build.yml"
-      - ".github/workflows/release.yml"
-      - "pytest.ini"
-      - ".gitattributes"
 
 env:
   CARGO_TERM_COLOR: always
@@ -113,9 +89,6 @@ jobs:
           rustc --edition=2024 tests/fixtures/difft_failure.rs -o target/debug/difft_failure
 
       - name: Run native desktop tests with both prebuilt executables
-        # Main validates the build and regressions to seed dependencies; desktop
-        # tests remain mandatory on every PR without adding a second full run.
-        if: github.event_name == 'pull_request'
         run: |
           sh tests/run-x11.sh -v --app-binary target/debug/git_master --failing-difft-binary target/debug/difft_failure --junitxml=test-results/e2e.xml
 

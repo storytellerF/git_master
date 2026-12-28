@@ -2,7 +2,7 @@
 
 ## 检查与产物
 
-[CI 工作流](../.github/workflows/ci.yml)在相关文件变更触发的 `main` 推送和以 `main` 为基准的 PR 中运行。两个触发范围均包含 `vendor/accesskit_atspi_common/**` 和 `vendor/gpui_platform_linux/**`，单独调整 AT-SPI 语义或 X11 坐标也会触发检查。Linux、macOS 和 Windows 检查默认构建。Linux E2E 作业从系统 Python 创建继承系统包的虚拟环境，先导入 GI 和 pyatspi 验证原生扩展，再执行无桌面的 Rust 业务与 GPUI 组件回归、驱动单测，构建普通桌面可执行文件和失败夹具，PR 还在独立 D-Bus 会话与 Xvfb 下通过 AT-SPI 串行运行桌面 pytest。即使测试失败，作业也会上传已有的 `test-results/` 诊断产物，保留 7 天。平台依赖和本地验证命令见[桌面测试与覆盖](testing.md)。
+[CI 工作流](../.github/workflows/ci.yml)在每次 `main` 推送和以 `main` 为基准的 PR 中运行。两个触发范围均包含 `vendor/accesskit_atspi_common/**` 和 `vendor/gpui_platform_linux/**`，单独调整 AT-SPI 语义或 X11 坐标也会触发检查。Linux、macOS 和 Windows 检查默认构建。Linux E2E 作业从系统 Python 创建继承系统包的虚拟环境，先导入 GI 和 pyatspi 验证原生扩展，再执行无桌面的 Rust 业务与 GPUI 组件回归、驱动单测，构建普通桌面可执行文件和失败夹具，随后在独立 D-Bus 会话与 Xvfb 下通过 AT-SPI 串行运行桌面 pytest。即使测试失败，作业也会上传已有的 `test-results/` 诊断产物，保留 7 天。平台依赖和本地验证命令见[桌面测试与覆盖](testing.md)。
 
 ## 发布包
 
@@ -16,7 +16,7 @@
 
 ## CI 缓存基线
 
-保持 push 和 pull-request 路径过滤一致。`main` 作业生产依赖缓存，PR 用完整桌面套件验证变更。`check` 与 `e2e` 作业 ID 属于默认 `Swatinem/rust-cache` 键的一部分，须保留，供 PR 恢复兼容的基准分支缓存。action 还隔离 runner 系统／架构、Rust 工具链和 Cargo 环境。仅 main 推送写缓存。检查成功后，主分支调用[共享构建](../.github/workflows/build.yml)生成下表中的归档并上传至 Actions。发布时从标签重新执行该构建，只读恢复主分支依赖缓存，不重复检查。
+每次推送到 `main` 和面向 `main` 的 PR 都运行完整桌面套件。`check` 与 `e2e` 作业 ID 属于默认 `Swatinem/rust-cache` 键的一部分，须保留，供 PR 恢复兼容的基准分支缓存。action 还隔离 runner 系统／架构、Rust 工具链和 Cargo 环境。仅 main 推送写缓存。检查成功后，主分支调用[共享构建](../.github/workflows/build.yml)生成下表中的归档并上传至 Actions。发布时从标签重新执行该构建，只读恢复主分支依赖缓存，不重复检查。
 
 缓存命中复用依赖产物，不复用应用 crate 或测试结果；所有验证命令仍执行。稳定工具链更新与依赖变化可能导致未命中。一个 PR 创建的缓存不是另一个 PR 的基线；成功的基准分支运行才是生产者。
 
@@ -32,7 +32,7 @@ gh run view RUN_ID --repo OWNER/REPO --log
 
 ### 缓存测量（2026-10-25）
 
-在隔离 fork 中，以生产者分支作为 PR 基准测量，使用与 `main` 相同的[基准分支缓存访问规则](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#restrictions-for-accessing-a-cache)。应用源码、lockfile 和 Rust 工具链不变；fork 起初没有缓存。冷验证也执行完整桌面套件，热生产者使用上述最终 main 行为。每种配置只测一次，不保证未来 runner 表现。
+在隔离 fork 中，以生产者分支作为 PR 基准测量，使用与 `main` 相同的[基准分支缓存访问规则](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#restrictions-for-accessing-a-cache)。应用源码、lockfile 和 Rust 工具链不变；fork 起初没有缓存。冷验证也执行完整桌面套件，测量时热生产者尚未运行桌面 pytest。每种配置只测一次，不保证未来 runner 表现。
 
 - [冷验证](https://github.com/AgentStart1/git_master/actions/runs/40173406657)
 - [热生产者](https://github.com/AgentStart1/git_master/actions/runs/40173924876)
